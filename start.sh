@@ -12,8 +12,8 @@ python -c "from src.pdf2bpmn.graph.neo4j_client import Neo4jClient; c = Neo4jCli
 
 # Start backend API server
 echo ""
-echo "🔧 Starting Backend API (port 8000)..."
-uv run python run.py api &
+echo "🔧 Starting Backend API (port 8001)..."
+uv run python run.py api --port 8001 &
 BACKEND_PID=$!
 
 # Wait for backend to start
@@ -28,16 +28,16 @@ fi
 
 # Start frontend dev server
 echo ""
-echo "🎨 Starting Frontend Dev Server (port 5173)..."
+echo "🎨 Starting Frontend Dev Server (port 5174)..."
 cd frontend && npm run dev &
 FRONTEND_PID=$!
 
 echo ""
 echo "=============================================="
 echo "✅ Services started!"
-echo "   - Backend API: http://localhost:8000"
-echo "   - API Docs: http://localhost:8000/docs"
-echo "   - Frontend: http://localhost:5173"
+echo "   - Backend API: http://localhost:8001"
+echo "   - API Docs: http://localhost:8001/docs"
+echo "   - Frontend: http://localhost:5174"
 echo ""
 echo "Press Ctrl+C to stop all services"
 echo "=============================================="

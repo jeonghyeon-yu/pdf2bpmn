@@ -72,8 +72,8 @@ uv run python run.py api
 cd frontend && npm install && npm run dev
 ```
 
-- **Frontend**: http://localhost:5173
-- **API Docs**: http://localhost:8000/docs
+- **Frontend**: http://localhost:5174
+- **API Docs**: http://localhost:8001/docs
 
 또는 한 번에 실행:
 

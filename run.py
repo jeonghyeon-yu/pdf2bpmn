@@ -136,7 +136,7 @@ def run_streamlit():
     subprocess.run([sys.executable, "-m", "streamlit", "run", str(app_path)])
 
 
-def run_api_server(host: str = "0.0.0.0", port: int = 8000):
+def run_api_server(host: str = "0.0.0.0", port: int = 8001):
     """Run the FastAPI server."""
     import uvicorn
     from src.pdf2bpmn.api.main import app
@@ -171,7 +171,7 @@ def main():
     # API server command
     api_parser = subparsers.add_parser("api", help="FastAPI 백엔드 서버 실행")
     api_parser.add_argument("--host", default="0.0.0.0", help="서버 호스트")
-    api_parser.add_argument("--port", type=int, default=8000, help="서버 포트")
+    api_parser.add_argument("--port", type=int, default=8001, help="서버 포트")
     
     # Init command
     init_parser = subparsers.add_parser("init", help="Neo4j 스키마 초기화")

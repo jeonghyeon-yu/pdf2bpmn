@@ -972,7 +972,7 @@ async def get_pdf_file(filename: str):
 def run_server():
     """Run the FastAPI server."""
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host="0.0.0.0", port=8001)
 
 
 if __name__ == "__main__":
