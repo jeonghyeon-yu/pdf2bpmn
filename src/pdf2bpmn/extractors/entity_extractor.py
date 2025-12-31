@@ -33,8 +33,14 @@ class ExtractedEntities(BaseModel):
 
 EXTRACTION_PROMPT = """You are an expert at extracting business process elements from Korean business documents.
 {existing_context}
+{section_context}
 Analyze the following text and extract:
 1. **Processes**: Business processes or procedures (절차, 업무 흐름, 처리 단계, 프로세스)
+   **CRITICAL RULE: Extract EXACTLY ONE process per section.**
+   - If a section heading is provided, use it as the process name (or a refined version of it).
+   - If no section heading, identify the single main process described in this text.
+   - DO NOT extract multiple processes from a single section - all tasks/activities belong to ONE process.
+   - If the text describes sub-steps or detailed procedures, they are TASKS within the main process, NOT separate processes.
 2. **Tasks/Activities**: Individual activities or actions (행위: ~한다, ~해야 한다, 점검, 승인, 검토, 접수, 등록, 통보, 보고)
 3. **Roles**: Actors or performers (담당자, 승인권자, 검토자, 부서명, 직책, 시스템, 외부기관)
 4. **Gateways**: Decision/branching POINTS only (분기점 - where flow splits or merges)
@@ -126,22 +132,28 @@ EXISTING_CONTEXT_TEMPLATE = """
 {task_list}
 
 **CRITICAL RULES FOR PROCESS IDENTIFICATION (프로세스 식별 규칙):**
-1. If a task clearly belongs to an EXISTING process listed above, use that EXACT process name for parent_process.
+1. **ONE PROCESS PER SECTION RULE (섹션당 하나의 프로세스 규칙):**
+   - Extract EXACTLY ONE process from each section of text.
+   - If a section heading is provided, use it (or a refined version) as the process name.
+   - All tasks, gateways, events, and decisions in this section belong to this ONE process.
+   - DO NOT extract multiple processes from a single section.
+
+2. If a task clearly belongs to an EXISTING process listed above, use that EXACT process name for parent_process.
    (태스크가 위에 나열된 기존 프로세스에 속하면, 정확히 그 프로세스 이름을 parent_process로 사용하세요)
 
-2. Do NOT create a new process if the content describes steps/tasks of an existing process.
+3. Do NOT create a new process if the content describes steps/tasks of an existing process.
    (내용이 기존 프로세스의 단계/태스크를 설명하는 경우 새 프로세스를 만들지 마세요)
 
-3. "발주 처리", "입고 검수", "대금 지급" etc. are likely TASKS within a larger process, NOT separate processes.
+4. "발주 처리", "입고 검수", "대금 지급" etc. are likely TASKS within a larger process, NOT separate processes.
    ("발주 처리", "입고 검수", "대금 지급" 등은 별도 프로세스가 아니라 상위 프로세스의 태스크일 가능성이 높습니다)
 
-4. Look for phrases like "~단계", "~절차", "제N조" which indicate sub-steps of an existing process.
+5. Look for phrases like "~단계", "~절차", "제N조" which indicate sub-steps of an existing process.
    ("~단계", "~절차", "제N조" 같은 표현은 기존 프로세스의 하위 단계를 나타냅니다)
 
-5. Only create a NEW process if the text explicitly defines a completely different business process.
+6. Only create a NEW process if the text explicitly defines a completely different business process.
    (텍스트가 완전히 다른 업무 프로세스를 명시적으로 정의하는 경우에만 새 프로세스를 생성하세요)
 
-6. For existing roles, use the EXACT same name - do not create duplicates with slightly different names.
+7. For existing roles, use the EXACT same name - do not create duplicates with slightly different names.
    (기존 역할의 경우 정확히 같은 이름을 사용하세요 - 약간 다른 이름으로 중복 생성하지 마세요)
 
 **CRITICAL RULES FOR TASK DEDUPLICATION (태스크 중복 제거 규칙):**
@@ -229,7 +241,8 @@ class EntityExtractor:
         text: str,
         existing_processes: list[str] = None,
         existing_roles: list[str] = None,
-        existing_tasks: list[dict] = None
+        existing_tasks: list[dict] = None,
+        section_heading: str = None
     ) -> ExtractedEntities:
         """Extract entities from text using LLM.
         
@@ -238,6 +251,7 @@ class EntityExtractor:
             existing_processes: 이미 추출된 프로세스 이름 목록
             existing_roles: 이미 추출된 역할 이름 목록
             existing_tasks: 이미 추출된 태스크 목록 [{name, role, process, order}, ...]
+            section_heading: 섹션 제목 (이것을 프로세스 이름으로 사용)
         
         Returns:
             ExtractedEntities: 추출된 엔티티들
@@ -250,9 +264,28 @@ class EntityExtractor:
                 existing_tasks
             )
             
+            # 섹션 컨텍스트 생성
+            section_context = ""
+            if section_heading:
+                # "(Part X)" 제거하여 원래 SOP 이름만 사용
+                clean_heading = section_heading
+                import re
+                # "(Part 1)", "(Part 2)" 같은 패턴 제거
+                clean_heading = re.sub(r'\s*\(Part\s+\d+\)\s*$', '', clean_heading).strip()
+                
+                section_context = f"""
+**SECTION CONTEXT (섹션 컨텍스트):**
+- Section Heading: "{section_heading}" (cleaned: "{clean_heading}")
+- **IMPORTANT**: This section is part of a larger SOP. Use the cleaned section heading (without "Part X") as the process name.
+- Extract EXACTLY ONE process from this section. All tasks, gateways, and events in this section belong to this single process.
+- If multiple sections share the same base name (e.g., "SOP Name (Part 1)" and "SOP Name (Part 2)"), they all belong to the SAME process.
+- Use the base SOP name (without Part suffix) as the process name.
+"""
+            
             result = self.chain.invoke({
                 "text": text,
-                "existing_context": existing_context
+                "existing_context": existing_context,
+                "section_context": section_context
             })
             return ExtractedEntities(**result)
         except Exception as e:
@@ -265,7 +298,8 @@ class EntityExtractor:
         doc_id: str,
         chunk_id: str = "",
         existing_processes: dict = None,
-        existing_roles: dict = None
+        existing_roles: dict = None,
+        section_heading: str = None
     ) -> dict[str, Any]:
         """Convert extracted data to entity objects with relationships."""
         existing_processes = existing_processes or {}
@@ -296,21 +330,60 @@ class EntityExtractor:
         process_name_to_id = dict(existing_processes)
         role_name_to_id = dict(existing_roles)
         
-        # Convert processes
-        for p in extracted.processes:
+        # Convert processes - ONE PROCESS PER SECTION RULE
+        # Clean section heading to remove "(Part X)" suffix
+        import re
+        clean_section_heading = section_heading
+        if section_heading:
+            # "(Part 1)", "(Part 2)" 같은 패턴 제거
+            clean_section_heading = re.sub(r'\s*\(Part\s+\d+\)\s*$', '', section_heading).strip()
+        
+        # If section_heading is provided and no processes extracted, create one from cleaned section heading
+        if clean_section_heading and not extracted.processes:
             proc_id = generate_id()
             proc = Process(
                 proc_id=proc_id,
-                name=p.get("name", "Unknown Process"),
-                purpose=p.get("description", ""),
-                description=p.get("description", "")
+                name=clean_section_heading,
+                purpose="",
+                description=""
             )
             entities["processes"].append(proc)
             process_name_to_id[proc.name.lower()] = proc_id
-            
-            # Link to source chunk
             if chunk_id:
                 entities["entity_chunk_map"][proc_id] = chunk_id
+        # If multiple processes extracted, use only the first one (or cleaned section heading if provided)
+        elif extracted.processes:
+            # If section heading provided, prefer cleaned version over extracted processes
+            if clean_section_heading:
+                proc_id = generate_id()
+                proc = Process(
+                    proc_id=proc_id,
+                    name=clean_section_heading,
+                    purpose=extracted.processes[0].get("description", ""),
+                    description=extracted.processes[0].get("description", "")
+                )
+                entities["processes"].append(proc)
+                process_name_to_id[proc.name.lower()] = proc_id
+                if chunk_id:
+                    entities["entity_chunk_map"][proc_id] = chunk_id
+            else:
+                # Use only the first process (one process per section rule)
+                p = extracted.processes[0]
+                proc_id = generate_id()
+                proc = Process(
+                    proc_id=proc_id,
+                    name=p.get("name", "Unknown Process"),
+                    purpose=p.get("description", ""),
+                    description=p.get("description", "")
+                )
+                entities["processes"].append(proc)
+                process_name_to_id[proc.name.lower()] = proc_id
+                if chunk_id:
+                    entities["entity_chunk_map"][proc_id] = chunk_id
+                
+                # Warn if multiple processes were extracted
+                if len(extracted.processes) > 1:
+                    print(f"   ⚠️ Warning: {len(extracted.processes)} processes extracted from one section. Using only the first: {proc.name}")
         
         # Convert roles
         for r in extracted.roles:

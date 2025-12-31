@@ -362,7 +362,11 @@ class PDFExtractor:
         doc_id: str, 
         page_texts: list[tuple[int, str]]
     ) -> list[Section]:
-        """Extract section hierarchy from document using SOP-based segmentation."""
+        """Extract section hierarchy from document using SOP-based segmentation.
+        
+        Each SOP is converted to one or more Sections based on size limits.
+        Large SOPs are split into multiple Sections to fit within LLM token limits.
+        """
         if not page_texts:
             # If no pages, return empty list or one section
             full_text = ""
@@ -381,7 +385,11 @@ class PDFExtractor:
         # Step 1: Identify SOP boundaries
         sop_boundaries = self._identify_sops(page_texts)
         
-        # Step 2: Extract sections from each SOP
+        # Maximum section size to fit within LLM token limits (approximately 8000 characters)
+        # This allows room for prompt overhead while staying within safe token limits
+        MAX_SECTION_SIZE = 8000
+        
+        # Step 2: Convert each SOP to Section(s), splitting if too large
         for sop in sop_boundaries:
             sop_title = sop["title"]
             sop_page_from = sop["page_from"]
@@ -397,12 +405,73 @@ class PDFExtractor:
             if not sop_pages:
                 continue
             
-            # Extract sections from this SOP
-            sop_sections = self._extract_sections_from_sop(
-                doc_id, sop_title, sop_pages, sop_page_from
-            )
+            # Combine all text for this SOP
+            full_sop_text = "\n".join(text for _, text in sop_pages)
             
-            all_sections.extend(sop_sections)
+            # If SOP content is small enough, create a single section
+            if len(full_sop_text) <= MAX_SECTION_SIZE:
+                abs_page_to = sop_pages[-1][0] if sop_pages else sop_page_from
+                section = Section(
+                    section_id=generate_id(),
+                    doc_id=doc_id,
+                    heading=sop_title,
+                    level=1,
+                    page_from=sop_page_from,
+                    page_to=abs_page_to,
+                    content=full_sop_text
+                )
+                all_sections.append(section)
+            else:
+                # Split large SOP into multiple sections by pages
+                current_section_pages = []
+                current_section_text = ""
+                current_page_from = sop_page_from
+                part_number = 1
+                total_parts_estimated = (len(full_sop_text) // MAX_SECTION_SIZE) + 1
+                
+                for page_num, text in sop_pages:
+                    # Check if adding this page would exceed the limit
+                    if current_section_text and len(current_section_text) + len(text) > MAX_SECTION_SIZE:
+                        # Save current section
+                        abs_page_to = current_section_pages[-1][0] if current_section_pages else current_page_from
+                        section_title = f"{sop_title} (Part {part_number})" if total_parts_estimated > 1 else sop_title
+                        section = Section(
+                            section_id=generate_id(),
+                            doc_id=doc_id,
+                            heading=section_title,
+                            level=1,
+                            page_from=current_page_from,
+                            page_to=abs_page_to,
+                            content=current_section_text
+                        )
+                        all_sections.append(section)
+                        
+                        # Start new section
+                        current_section_pages = [(page_num, text)]
+                        current_section_text = text
+                        current_page_from = page_num
+                        part_number += 1
+                    else:
+                        current_section_pages.append((page_num, text))
+                        if current_section_text:
+                            current_section_text += "\n" + text
+                        else:
+                            current_section_text = text
+                
+                # Save the last section
+                if current_section_text:
+                    abs_page_to = current_section_pages[-1][0] if current_section_pages else current_page_from
+                    section_title = f"{sop_title} (Part {part_number})" if total_parts_estimated > 1 else sop_title
+                    section = Section(
+                        section_id=generate_id(),
+                        doc_id=doc_id,
+                        heading=section_title,
+                        level=1,
+                        page_from=current_page_from,
+                        page_to=abs_page_to,
+                        content=current_section_text
+                    )
+                    all_sections.append(section)
         
         # Step 3: If no sections were extracted, create a fallback section
         if not all_sections:

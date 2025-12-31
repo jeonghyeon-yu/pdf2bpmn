@@ -327,6 +327,12 @@ async function handleDrop(event) {
 async function uploadAndProcess(file) {
   try {
     await store.uploadFile(file)
+    // Check Neo4j for existing data after upload
+    neo4jStatus.value = await store.checkNeo4jStatus()
+    
+    if (neo4jStatus.value.has_data) {
+      showNeo4jDialog.value = true
+    }
   } catch (e) {
     console.error('Upload failed:', e)
   }

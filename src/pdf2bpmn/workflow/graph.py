@@ -157,7 +157,8 @@ class PDF2BPMNWorkflow:
                 section.content,
                 existing_processes=existing_process_names,
                 existing_roles=existing_role_names,
-                existing_tasks=existing_tasks_info
+                existing_tasks=existing_tasks_info,
+                section_heading=section.heading
             )
             
             # Convert to entity objects with relationships
@@ -166,7 +167,8 @@ class PDF2BPMNWorkflow:
                 doc_id,
                 chunk_id=section_chunk_id,
                 existing_processes=self.process_name_to_id,
-                existing_roles=self.role_name_to_id
+                existing_roles=self.role_name_to_id,
+                section_heading=section.heading
             )
             
             # Collect entities
@@ -281,7 +283,8 @@ class PDF2BPMNWorkflow:
                     section.content,
                     existing_processes=existing_process_names,
                     existing_roles=existing_role_names,
-                    existing_tasks=existing_tasks_info
+                    existing_tasks=existing_tasks_info,
+                    section_heading=section.heading
                 )
                 
                 # Convert to entity objects
@@ -290,7 +293,8 @@ class PDF2BPMNWorkflow:
                     doc_id,
                     chunk_id=section_chunk_id,
                     existing_processes=self.process_name_to_id,
-                    existing_roles=self.role_name_to_id
+                    existing_roles=self.role_name_to_id,
+                    section_heading=section.heading
                 )
                 
                 # Collect entities
@@ -535,6 +539,7 @@ class PDF2BPMNWorkflow:
     def _merge_duplicate_processes(self, processes: list) -> tuple[list, dict]:
         """
         같은 이름의 프로세스를 병합하고, 병합된 프로세스 ID 매핑을 반환.
+        "(Part X)"가 포함된 프로세스도 같은 기본 이름으로 병합.
         
         Returns:
             tuple: (병합된 프로세스 목록, {기존 process_id -> 병합된 process_id} 매핑)
@@ -542,10 +547,16 @@ class PDF2BPMNWorkflow:
         if not processes:
             return [], {}
         
-        # 이름별로 프로세스 그룹화
+        # 이름 정규화 함수: "(Part X)" 제거
+        def normalize_name(name: str) -> str:
+            import re
+            normalized = re.sub(r'\s*\(Part\s+\d+\)\s*$', '', name.lower().strip())
+            return normalized
+        
+        # 정규화된 이름별로 프로세스 그룹화
         name_to_processes = {}
         for proc in processes:
-            name_key = proc.name.lower().strip()
+            name_key = normalize_name(proc.name)
             if name_key not in name_to_processes:
                 name_to_processes[name_key] = []
             name_to_processes[name_key].append(proc)
@@ -556,6 +567,16 @@ class PDF2BPMNWorkflow:
         for name_key, proc_group in name_to_processes.items():
             # 첫 번째 프로세스를 primary로 선택
             primary = proc_group[0]
+            
+            # primary 프로세스 이름에서 "(Part X)" 제거
+            import re
+            if re.search(r'\(Part\s+\d+\)', primary.name):
+                # 정규화된 이름을 원래 대소문자 형식으로 복원 (첫 글자만 대문자)
+                normalized = normalize_name(primary.name)
+                # 단어별로 첫 글자만 대문자로 변환
+                words = normalized.split()
+                primary.name = ' '.join(word.capitalize() if word else word for word in words)
+            
             unique_processes.append(primary)
             
             # 나머지 프로세스의 정보를 primary에 병합
@@ -569,7 +590,7 @@ class PDF2BPMNWorkflow:
                 if other.purpose and not primary.purpose:
                     primary.purpose = other.purpose
                 
-                print(f"   🔗 프로세스 병합: '{other.name}' ({other.proc_id[:8]}...) → ({primary.proc_id[:8]}...)")
+                print(f"   🔗 프로세스 병합: '{other.name}' ({other.proc_id[:8]}...) → '{primary.name}' ({primary.proc_id[:8]}...)")
             
             # primary도 자기 자신으로 매핑 (일관성)
             process_id_mapping[primary.proc_id] = primary.proc_id

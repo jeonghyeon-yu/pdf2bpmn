@@ -21,7 +21,7 @@ class Config:
     NEO4J_PASSWORD: str = os.getenv("NEO4J_PASSWORD", "1234567bpmn")
     
     # Paths
-    BASE_DIR: Path = Path(__file__).parent.parent.parent.parent
+    BASE_DIR: Path = Path(__file__).parent.parent.parent
     OUTPUT_DIR: Path = BASE_DIR / "output"
     UPLOAD_DIR: Path = BASE_DIR / "uploads"
     TEMPLATES_DIR: Path = Path(__file__).parent / "templates"

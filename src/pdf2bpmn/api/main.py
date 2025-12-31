@@ -84,6 +84,17 @@ async def get_neo4j_status():
             """)
             record = result.single()
             
+            # record가 None인 경우 처리 (데이터가 없을 때)
+            if record is None:
+                return {
+                    "has_data": False,
+                    "counts": {
+                        "processes": 0,
+                        "tasks": 0,
+                        "roles": 0
+                    }
+                }
+            
             has_data = record["processes"] > 0 or record["tasks"] > 0 or record["roles"] > 0
             
             return {
@@ -175,8 +186,9 @@ async def process_pdf_background(job_id: str):
         {"name": "extract_candidates", "label": "엔티티 추출", "status": "pending"},
         {"name": "normalize_entities", "label": "정규화 및 중복 제거", "status": "pending"},
         {"name": "create_relationships", "label": "관계 생성", "status": "pending"},
-        {"name": "generate_bpmn", "label": "BPMN 생성", "status": "pending"},
+        {"name": "generate_skills", "label": "Agent Skill 문서 생성", "status": "pending"},
         {"name": "generate_dmn", "label": "DMN 생성", "status": "pending"},
+        {"name": "assemble_bpmn", "label": "BPMN 생성", "status": "pending"},
         {"name": "export", "label": "결과 저장", "status": "pending"},
     ]
     job["steps"] = steps
@@ -293,22 +305,28 @@ async def process_pdf_background(job_id: str):
         update_step(job, 5, "completed", 82, "Agent Skill 문서 생성 완료")
         await asyncio.sleep(0)
         
-        # Note: BPMN is now generated on-demand when viewing processes, not during ingestion
-        
         # Step 7: Generate DMN
-        update_step(job, 6, "processing", 88, "DMN 의사결정 테이블 생성 중...")
+        update_step(job, 6, "processing", 85, "DMN 의사결정 테이블 생성 중...")
         await asyncio.sleep(0)
         result = await loop.run_in_executor(executor, workflow.generate_dmn, state)
         state.update(result)
-        update_step(job, 6, "completed", 92, "DMN 생성 완료")
+        update_step(job, 6, "completed", 88, "DMN 생성 완료")
         await asyncio.sleep(0)
         
-        # Step 8: Export
-        update_step(job, 7, "processing", 95, "결과물 저장 중...")
+        # Step 8: Assemble BPMN
+        update_step(job, 7, "processing", 90, "BPMN 파일 생성 중...")
+        await asyncio.sleep(0)
+        result = await loop.run_in_executor(executor, workflow.assemble_bpmn, state)
+        state.update(result)
+        update_step(job, 7, "completed", 92, "BPMN 생성 완료")
+        await asyncio.sleep(0)
+        
+        # Step 9: Export
+        update_step(job, 8, "processing", 95, "결과물 저장 중...")
         await asyncio.sleep(0)
         result = await loop.run_in_executor(executor, workflow.export_artifacts, state)
         state.update(result)
-        update_step(job, 7, "completed", 100, "완료!")
+        update_step(job, 8, "completed", 100, "완료!")
         
         # Store result summary
         job["status"] = "completed"
@@ -332,6 +350,13 @@ async def process_pdf_background(job_id: str):
         
         workflow.neo4j.close()
         
+    except asyncio.CancelledError:
+        # Server shutdown - cancel background task gracefully
+        job["status"] = "error"
+        job["error"] = "작업이 취소되었습니다"
+        job["detail_message"] = "서버 종료로 인해 작업이 중단되었습니다"
+        job["current_step"] = "cancelled"
+        print("Background processing cancelled (server shutdown)")
     except Exception as e:
         import traceback
         job["status"] = "error"
