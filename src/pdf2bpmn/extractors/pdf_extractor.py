@@ -123,11 +123,14 @@ class PDFExtractor:
     def _get_llm(self) -> ChatOpenAI:
         """Get or initialize LLM for SOP identification."""
         if self._llm is None:
-            self._llm = ChatOpenAI(
-                model=Config.OPENAI_MODEL,
-                api_key=Config.OPENAI_API_KEY,
-                temperature=0
-            )
+            llm_kwargs = {
+                "model": Config.OPENAI_MODEL,
+                "api_key": Config.OPENAI_API_KEY,
+                "temperature": 0
+            }
+            if Config.OPENAI_BASE_URL:
+                llm_kwargs["base_url"] = Config.OPENAI_BASE_URL
+            self._llm = ChatOpenAI(**llm_kwargs)
         return self._llm
     
     def _get_sop_parser(self) -> JsonOutputParser:

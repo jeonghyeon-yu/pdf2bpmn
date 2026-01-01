@@ -182,11 +182,14 @@ class EntityExtractor:
     """Extract business process entities using LLM."""
     
     def __init__(self):
-        self.llm = ChatOpenAI(
-            model=Config.OPENAI_MODEL,
-            api_key=Config.OPENAI_API_KEY,
-            temperature=0
-        )
+        llm_kwargs = {
+            "model": Config.OPENAI_MODEL,
+            "api_key": Config.OPENAI_API_KEY,
+            "temperature": 0
+        }
+        if Config.OPENAI_BASE_URL:
+            llm_kwargs["base_url"] = Config.OPENAI_BASE_URL
+        self.llm = ChatOpenAI(**llm_kwargs)
         self.parser = JsonOutputParser(pydantic_object=ExtractedEntities)
         self.prompt = ChatPromptTemplate.from_template(EXTRACTION_PROMPT)
         self.chain = self.prompt | self.llm | self.parser

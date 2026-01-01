@@ -13,10 +13,13 @@ class VectorSearch:
     
     def __init__(self, neo4j_client: Neo4jClient):
         self.neo4j = neo4j_client
-        self.embeddings = OpenAIEmbeddings(
-            model=Config.OPENAI_EMBEDDING_MODEL,
-            api_key=Config.OPENAI_API_KEY
-        )
+        embeddings_kwargs = {
+            "model": Config.OPENAI_EMBEDDING_MODEL,
+            "api_key": Config.OPENAI_API_KEY
+        }
+        if Config.OPENAI_BASE_URL:
+            embeddings_kwargs["base_url"] = Config.OPENAI_BASE_URL
+        self.embeddings = OpenAIEmbeddings(**embeddings_kwargs)
         self.merge_threshold = Config.SIMILARITY_MERGE_THRESHOLD
         self.review_threshold = Config.SIMILARITY_REVIEW_THRESHOLD
     

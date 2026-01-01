@@ -145,6 +145,12 @@ def run_api_server(host: str = "0.0.0.0", port: int = 8001):
     uvicorn.run(app, host=host, port=port)
 
 
+def run_agent_server():
+    """Run the ProcessGPT Agent SDK server."""
+    from src.pdf2bpmn.agent.server import main
+    main()
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="PDF to BPMN Converter - 업무 편람을 BPMN/DMN/Skill 문서로 변환"
@@ -176,6 +182,9 @@ def main():
     # Init command
     init_parser = subparsers.add_parser("init", help="Neo4j 스키마 초기화")
     
+    # Agent server command
+    agent_parser = subparsers.add_parser("agent", help="ProcessGPT Agent 서버 실행")
+    
     args = parser.parse_args()
     
     if args.command == "convert":
@@ -196,6 +205,8 @@ def main():
                 print("❌ Neo4j 연결 실패")
         finally:
             client.close()
+    elif args.command == "agent":
+        run_agent_server()
     else:
         parser.print_help()
 

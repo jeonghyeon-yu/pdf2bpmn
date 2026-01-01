@@ -24,6 +24,7 @@ dependencies = [
     "uvicorn>=0.32.0",
     "python-multipart>=0.0.12",
     "process-gpt-agent-sdk==0.4.12",
+    "supabase>=2.0.0",
 ]
 
 [build-system]
