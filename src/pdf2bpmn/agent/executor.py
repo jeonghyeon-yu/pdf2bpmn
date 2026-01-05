@@ -22,6 +22,7 @@ from a2a.utils import new_agent_text_message, new_text_artifact
 
 from ..workflow.graph import PDF2BPMNWorkflow
 from ..config import Config
+from ..converters.bpmn_to_json import BPMNToJSONConverter
 
 logger = logging.getLogger(__name__)
 
@@ -447,13 +448,16 @@ class PDF2BPMNExecutor(AgentExecutor):
                 if user_input.strip():
                     pdf_paths.append(user_input.strip())
         
-        # 2순위: query에서 재귀적 탐색
+        # 2순위: query에서 재귀적 탐색 (강건한 파싱)
         if not pdf_paths and query:
             logger.info("📝 query 처리 중...")
             try:
                 query_str = query.strip() if isinstance(query, str) else str(query)
+                logger.debug(f"query 원본 (처음 500자): {query_str[:500]}")
                 
-                # { 로 시작하는 JSON 추출
+                json_str = None
+                
+                # 방법 1: 줄 단위로 파싱 (라벨 줄 건너뛰기)
                 lines = query_str.split('\n')
                 json_lines = []
                 in_json = False
@@ -461,32 +465,68 @@ class PDF2BPMNExecutor(AgentExecutor):
                 
                 for line in lines:
                     stripped = line.strip()
+                    # 빈 줄이나 "[InputData]" 같은 라벨 줄은 건너뛰기
+                    if not stripped:
+                        continue
+                    # [로 시작하고 ]로 끝나는 라벨 줄 건너뛰기 (예: "[InputData]")
+                    if stripped.startswith('[') and stripped.endswith(']'):
+                        logger.debug(f"라벨 줄 건너뛰기: {stripped}")
+                        continue
+                    
                     if not in_json and stripped.startswith('{'):
                         in_json = True
                         json_lines = [line]
                         brace_count = stripped.count('{') - stripped.count('}')
+                        logger.debug(f"JSON 시작 발견: {stripped[:100]}")
                     elif in_json:
                         json_lines.append(line)
                         brace_count += stripped.count('{') - stripped.count('}')
                         if brace_count <= 0:
+                            logger.debug("JSON 끝 발견")
                             break
                 
-                # JSON 파싱
+                # JSON 파싱 시도
                 if json_lines:
-                    query_str = '\n'.join(json_lines)
+                    json_str = '\n'.join(json_lines)
+                    logger.debug(f"추출된 JSON (처음 300자): {json_str[:300]}")
+                else:
+                    # 방법 2: 전체 텍스트에서 { } 쌍 찾기 (더 강건한 방법)
+                    logger.debug("방법 1 실패, 방법 2 시도: 전체 텍스트에서 { } 쌍 찾기")
+                    start_idx = query_str.find('{')
+                    if start_idx >= 0:
+                        brace_count = 0
+                        end_idx = start_idx
+                        for i in range(start_idx, len(query_str)):
+                            if query_str[i] == '{':
+                                brace_count += 1
+                            elif query_str[i] == '}':
+                                brace_count -= 1
+                                if brace_count == 0:
+                                    end_idx = i + 1
+                                    break
+                        if brace_count == 0:
+                            json_str = query_str[start_idx:end_idx]
+                            logger.debug(f"방법 2로 JSON 추출 성공 (길이: {len(json_str)})")
                 
-                try:
-                    query_data = json.loads(query_str)
-                    if isinstance(query_data, dict):
-                        # 재귀적으로 파일 경로 찾기
-                        temp_paths = self._extract_pdf_paths_from_form_fields(query_data, task_id)
-                        if temp_paths:
-                            pdf_paths.extend(temp_paths)
-                            logger.info(f"✅ query에서 {len(temp_paths)}개의 파일 경로 발견")
-                except json.JSONDecodeError:
-                    logger.debug(f"query JSON 파싱 실패: {query_str[:200]}")
+                if json_str:
+                    try:
+                        query_data = json.loads(json_str)
+                        if isinstance(query_data, dict):
+                            # 재귀적으로 파일 경로 찾기
+                            temp_paths = self._extract_pdf_paths_from_form_fields(query_data, task_id)
+                            if temp_paths:
+                                pdf_paths.extend(temp_paths)
+                                logger.info(f"✅ query에서 {len(temp_paths)}개의 파일 경로 발견")
+                            else:
+                                logger.warning(f"query에서 파일 경로를 찾을 수 없음. query_data 키: {list(query_data.keys())[:10]}")
+                        else:
+                            logger.warning(f"query_data가 dict가 아님: {type(query_data)}")
+                    except json.JSONDecodeError as e:
+                        logger.warning(f"query JSON 파싱 실패: {str(e)}, 시도한 JSON (처음 300자): {json_str[:300]}")
+                else:
+                    logger.warning(f"query에서 JSON 객체를 찾을 수 없음. query 원본 (처음 500자): {query_str[:500]}")
             except Exception as e:
-                logger.warning(f"query 처리 중 오류: {e}")
+                logger.warning(f"query 처리 중 오류: {e}", exc_info=True)
         
         logger.info(f"📊 추출 결과: {len(pdf_paths)}개의 경로 발견")
         
@@ -851,9 +891,24 @@ class PDF2BPMNExecutor(AgentExecutor):
         
         # ========== 단계 1: 초기화 및 컨텍스트 추출 ==========
         try:
+            logger.info("=" * 80)
             logger.info("🚀 PDF2BPMN 파이프라인 실행 시작")
+            logger.info("=" * 80)
             
             # 컨텍스트 데이터 추출
+            context_data = context.get_context_data()
+            todo_record = context_data.get("row", {})
+            
+            # 진단 로깅: 받은 데이터 확인
+            logger.info("📋 받은 컨텍스트 데이터:")
+            logger.info(f"   - task_id: {todo_record.get('id')}")
+            logger.info(f"   - proc_inst_id: {todo_record.get('proc_inst_id')}")
+            logger.info(f"   - agent_mode: {todo_record.get('agent_mode')}")
+            logger.info(f"   - agent_orch: {todo_record.get('agent_orch')}")
+            logger.info(f"   - status: {todo_record.get('status')}")
+            logger.info(f"   - query 존재: {bool(todo_record.get('query'))}")
+            logger.info(f"   - user_input 존재: {bool(todo_record.get('user_input'))}")
+            
             ctx_data = self._extract_context_data(context)
             proc_inst_id = ctx_data["proc_inst_id"]
             task_id = ctx_data["task_id"]
@@ -1126,8 +1181,7 @@ class PDF2BPMNExecutor(AgentExecutor):
             )
             
             # TaskArtifactUpdateEvent 전송 (최종 결과)
-            # Storage URL만 저장 (XML 내용은 제거하여 DB 부담 최소화)
-            # 다른 API로 전송 시 Storage URL에서 파일을 다운로드하여 사용
+            # BPMN XML 내용도 포함하여 저장
             
             # Storage URL 우선, 없으면 로컬 경로 사용
             def get_file_url(file_info: Dict[str, Any]) -> Optional[str]:
@@ -1135,6 +1189,32 @@ class PDF2BPMNExecutor(AgentExecutor):
                 if not file_info:
                     return None
                 return file_info.get("storage_url") or file_info.get("file_path")
+            
+            # BPMN XML 내용 가져오기
+            bpmn_xmls = state.get("bpmn_xmls", {})
+            
+            # BPMN XML → processDefinition JSON 변환기 초기화
+            converter = BPMNToJSONConverter()
+            
+            # 각 프로세스별로 processDefinition 생성
+            process_definitions = {}
+            for proc in processes:
+                proc_id = proc.proc_id
+                bpmn_xml = bpmn_xmls.get(proc_id)
+                
+                if bpmn_xml:
+                    try:
+                        logger.info(f"🔄 BPMN XML → processDefinition 변환 중: {proc.name}")
+                        process_definition = converter.convert(
+                            bpmn_xml=bpmn_xml,
+                            process_definition_id=proc_id,
+                            process_name=proc.name
+                        )
+                        process_definitions[proc_id] = process_definition
+                        logger.info(f"✅ processDefinition 변환 완료: {proc.name}")
+                    except Exception as e:
+                        logger.error(f"❌ processDefinition 변환 실패 ({proc.name}): {e}", exc_info=True)
+                        process_definitions[proc_id] = None
             
             artifact_payload = {
                 "bpmn_result": {
@@ -1148,6 +1228,8 @@ class PDF2BPMNExecutor(AgentExecutor):
                             "bpmn_file": get_file_url(files_info["bpmn_files"].get(proc.proc_id, {})),
                             "bpmn_file_name": files_info["bpmn_files"].get(proc.proc_id, {}).get("file_name"),
                             "bpmn_storage_path": files_info["bpmn_files"].get(proc.proc_id, {}).get("storage_path"),
+                            "bpmn_content": bpmn_xmls.get(proc.proc_id),  # BPMN XML 내용
+                            "process_definition": process_definitions.get(proc.proc_id),  # processDefinition JSON 추가
                             "statistics": {
                                 "tasks": len([t for t in tasks if t.process_id == proc.proc_id]),
                                 "roles": len(set(
@@ -1188,10 +1270,15 @@ class PDF2BPMNExecutor(AgentExecutor):
                 }
             }
             
+            # JSON 직렬화 (표준: \n이 이스케이프됨)
             artifact_json = json.dumps(artifact_payload, ensure_ascii=False)
-            artifact_size = len(artifact_json.encode('utf-8'))
             
-            logger.info(f"✅ Artifact JSON 크기: {artifact_size / 1024:.2f}KB (Storage URL만 저장)")
+            # 참고: JSON 표준상 \n은 이스케이프되어 저장되지만,
+            # DB가 JSONB/TEXT 타입으로 저장하면 실제 개행 문자로 조회될 수 있습니다.
+            # JSON 파싱 시 자동으로 실제 개행 문자로 변환됩니다.
+            
+            artifact_size = len(artifact_json.encode('utf-8'))
+            logger.info(f"✅ Artifact JSON 크기: {artifact_size / 1024:.2f}KB (BPMN XML 내용 포함)")
             
             artifact = new_text_artifact(
                 name="bpmn_result",
@@ -1207,6 +1294,7 @@ class PDF2BPMNExecutor(AgentExecutor):
                     taskId=task_id,
                 )
             )
+            
             
             logger.info("✅ PDF2BPMN 파이프라인 완료")
             

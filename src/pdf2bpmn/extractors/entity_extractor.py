@@ -32,21 +32,68 @@ class ExtractedEntities(BaseModel):
 
 
 EXTRACTION_PROMPT = """You are an expert at extracting business process elements from Korean business documents.
+Your goal is to extract ALL relevant process elements from ANY type of business document, regardless of format or structure.
+
 {existing_context}
 {section_context}
+
+**GENERAL EXTRACTION GUIDELINES (일반 추출 가이드라인):**
+- Work with documents of ANY format: formal procedures, informal descriptions, tables, lists, narrative text, etc.
+- Extract entities even from brief or abstract descriptions
+- If text is unclear, make reasonable inferences based on context and naming patterns
+- Prioritize completeness over precision - it's better to extract something than nothing
+
 Analyze the following text and extract:
 1. **Processes**: Business processes or procedures (절차, 업무 흐름, 처리 단계, 프로세스)
-   **CRITICAL RULE: Extract EXACTLY ONE process per section.**
+   **CRITICAL RULE: Extract EXACTLY ONE process per section/SOP.**
+   - **SOP별 추출 규칙**: 하나의 SOP(표준작업절차서)는 하나의 프로세스를 나타냅니다.
    - If a section heading is provided, use it as the process name (or a refined version of it).
+   - If the section heading contains "(Part X)", remove it and use the base SOP title as the process name.
    - If no section heading, identify the single main process described in this text.
    - DO NOT extract multiple processes from a single section - all tasks/activities belong to ONE process.
+   - DO NOT create separate processes for different parts of the same SOP - they are all part of ONE process.
    - If the text describes sub-steps or detailed procedures, they are TASKS within the main process, NOT separate processes.
 2. **Tasks/Activities**: Individual activities or actions (행위: ~한다, ~해야 한다, 점검, 승인, 검토, 접수, 등록, 통보, 보고)
+   **MANDATORY TASK EXTRACTION (필수 태스크 추출):**
+   - **You MUST extract at least one task from this section, even if the text is brief or abstract.**
+   - **If you cannot find explicit tasks, extract activities from the process name or section heading.**
+   - **DO NOT return an empty tasks array under any circumstances.**
+   - **Examples of mandatory extraction:**
+     * "요청 관리 절차서" → MUST extract tasks like: "요청 접수", "요청 검토", "요청 처리", "요청 완료" etc.
+     * "서비스 수준 관리 절차서" → MUST extract: "서비스 수준 관리" or "서비스 수준 관리 활동 수행"
+     * Even if text only says "요청을 관리한다", extract: "요청 관리" as a task
+     * If text describes a process but no explicit tasks, infer at least 2-3 tasks from the process name and context
+   - **If text is very brief or abstract**: Extract at least ONE main activity from the process name or section heading
+     * Example: "서비스 수준 관리 절차서" → task: "서비스 수준 관리" or "서비스 수준 관리 활동 수행"
+     * Example: "요청관리 프로세스" → task: "요청 관리" or "요청 처리"
+   - **Look for action verbs**: 한다, 수행한다, 처리한다, 검토한다, 승인한다, 작성한다, 제출한다, 등록한다, 통보한다, 보고한다, 확인한다, 관리한다, 운영한다, 점검한다, 등
+   - **Look for numbered steps**: 1단계, 2단계, Step 1, Step 2, 첫째, 둘째, ①, ②, (1), (2)
+   - **Look for procedural phrases**: 다음 단계, 이후, 완료 후, 다음으로, 그 다음, 이어서
+   - **Look for imperative forms**: ~하라, ~해야 한다, ~필요하다, ~요구된다
+   - **Look for process descriptions**: Even if text describes "what should be done" rather than "how", extract the main activity
+   - **General patterns to extract as tasks**:
+     * Process name + "수행", "관리", "처리", "운영" → Extract as task
+     * "~를 한다", "~을 수행한다" → Extract as task
+     * Section headings that describe activities → Extract as task
+   - Each task MUST have a parent_process field set to the process name extracted from this section
 3. **Roles**: Actors or performers (담당자, 승인권자, 검토자, 부서명, 직책, 시스템, 외부기관)
+   - Extract roles even if not explicitly stated - infer from context (e.g., "운영자", "관리자", "담당자")
+   - Look for role indicators: ~자가, ~담당, ~부서, ~팀, ~기관, ~시스템
+   - Common roles: 운영자, 관리자, 담당자, 승인권자, 검토자, 요청자, 처리자
 4. **Gateways**: Decision/branching POINTS only (분기점 - where flow splits or merges)
+   - Extract gateways when you see conditional logic: "~인 경우", "~면", "~시", "아니면", "그렇지 않으면"
+   - Even if not explicitly stated, infer gateways from conditional flows
+   - Look for decision points: "판단", "확인", "검토", "여부", "기준"
 5. **Events**: Start/End triggers (요청 접수 시, 신청서 제출 후, 정기적으로, 완료 시)
+   - Extract start events: "시작", "요청 시", "발생 시", "접수 시", "제출 시"
+   - Extract end events: "완료", "종료", "완료 시", "종료 시", "마무리"
+   - Look for temporal triggers: "정기적으로", "주기적으로", "매월", "매주"
 6. **Decisions**: Business rules or decision logic (if-then rules)
+   - Extract decision points and their logic
+   - Look for business rules: "규칙", "기준", "조건", "판단"
 7. **Rules**: Specific decision rules (조건-결과 pairs)
+   - Extract if-then patterns: "만약 ~이면", "~인 경우", "~시", "~하면"
+   - Extract decision tables or rule sets
 
 IMPORTANT: Also extract RELATIONSHIPS between entities:
 8. **task_role_mappings**: Which role performs which task
@@ -157,23 +204,30 @@ EXISTING_CONTEXT_TEMPLATE = """
    (기존 역할의 경우 정확히 같은 이름을 사용하세요 - 약간 다른 이름으로 중복 생성하지 마세요)
 
 **CRITICAL RULES FOR TASK DEDUPLICATION (태스크 중복 제거 규칙):**
-7. BEFORE creating a new task, check the EXISTING TASKS list above. If a similar task already exists, DO NOT create a duplicate.
-   (새 태스크를 만들기 전에 위의 기존 태스크 목록을 확인하세요. 유사한 태스크가 이미 있으면 중복 생성하지 마세요)
+7. BEFORE creating a new task, check the EXISTING TASKS list above. 
+   - Only skip if the task is EXACTLY the same (same name, same process, same role).
+   - If the task is similar but has different details, different order, or is in a different context, CREATE IT.
+   - DO NOT skip tasks just because they sound similar - different tasks should be extracted separately.
+   - **IMPORTANT**: Extract ALL distinct tasks from the current section, even if they seem similar to existing tasks.
 
-8. Tasks performed by the SAME ROLE in sequence WITHOUT requiring other department collaboration should be MERGED into ONE task.
-   (다른 부서 협업 없이 같은 역할이 연속으로 수행하는 작업은 하나의 태스크로 통합해야 합니다)
-   Examples of tasks to MERGE (통합해야 할 태스크 예시):
-   - "구매요청서 접수" + "형식 검토" → "구매요청서 접수 및 형식 검토" (same role: 구매담당자)
-   - "견적서 검토" + "견적 비교" → "견적서 검토 및 비교" (same role)
+8. **IMPORTANT**: Extract ALL distinct tasks from the current section.
+   - Only merge tasks if they are TRULY the same task described differently (e.g., "요청 접수" and "요청 접수" are the same).
+   - If tasks are sequential steps or different activities, extract them as SEPARATE tasks.
+   - Example: "요청 접수", "요청 검토", "요청 처리" are THREE separate tasks, not one.
+   - Example: "구매요청서 접수", "구매요청서 검토", "구매요청서 승인" are THREE separate tasks.
+   - DO NOT merge tasks just because they are performed by the same role or are sequential.
 
-9. Tasks are SEPARATE only when:
-   - Different roles perform them (역할이 다를 때)
-   - There is a waiting/approval point between them (승인/대기 시점이 있을 때)
-   - They belong to different stages requiring handoff (업무 인계가 필요한 다른 단계일 때)
+9. Tasks are SEPARATE when:
+   - They are different activities (even if performed by the same role)
+   - They have different names
+   - They are described as sequential steps (1단계, 2단계, 첫째, 둘째, etc.)
+   - They belong to different parts of the process
+   - They have different order numbers
+   - They are mentioned as separate actions in the text
 
-10. If the current text provides MORE DETAIL about an existing task, DO NOT create a new task.
-    Instead, the existing task's description should be enhanced (but this is handled in post-processing).
-    (현재 텍스트가 기존 태스크에 대한 추가 설명이면 새 태스크를 만들지 마세요)
+10. DO NOT merge tasks unless they are EXACTLY the same activity.
+    - If the current text describes a new activity or step, extract it as a NEW task.
+    - If the text provides more detail about an existing task, you can still extract it if it represents a distinct step.
 
 """
 
@@ -245,7 +299,8 @@ class EntityExtractor:
         existing_processes: list[str] = None,
         existing_roles: list[str] = None,
         existing_tasks: list[dict] = None,
-        section_heading: str = None
+        section_heading: str = None,
+        sop_title: str = None
     ) -> ExtractedEntities:
         """Extract entities from text using LLM.
         
@@ -269,20 +324,37 @@ class EntityExtractor:
             
             # 섹션 컨텍스트 생성
             section_context = ""
-            if section_heading:
-                # "(Part X)" 제거하여 원래 SOP 이름만 사용
-                clean_heading = section_heading
+            if section_heading or sop_title:
+                # sop_title이 있으면 우선 사용 (원본 SOP 제목)
+                base_sop_name = sop_title if sop_title else section_heading
                 import re
                 # "(Part 1)", "(Part 2)" 같은 패턴 제거
-                clean_heading = re.sub(r'\s*\(Part\s+\d+\)\s*$', '', clean_heading).strip()
+                clean_heading = re.sub(r'\s*\(Part\s+\d+\)\s*$', '', base_sop_name).strip() if base_sop_name else ""
                 
                 section_context = f"""
 **SECTION CONTEXT (섹션 컨텍스트):**
-- Section Heading: "{section_heading}" (cleaned: "{clean_heading}")
-- **IMPORTANT**: This section is part of a larger SOP. Use the cleaned section heading (without "Part X") as the process name.
-- Extract EXACTLY ONE process from this section. All tasks, gateways, and events in this section belong to this single process.
-- If multiple sections share the same base name (e.g., "SOP Name (Part 1)" and "SOP Name (Part 2)"), they all belong to the SAME process.
-- Use the base SOP name (without Part suffix) as the process name.
+- Section Heading: "{section_heading}"
+- Original SOP Title: "{sop_title}" (if available)
+- **CRITICAL: This section MUST yield at least one task. If the text is brief, infer tasks from the process name or section heading.**
+- Base SOP Name: "{clean_heading}"
+- **CRITICAL RULE**: This section belongs to SOP "{clean_heading}". 
+- **EXTRACT EXACTLY ONE process** from this section. The process name should reflect the SOP name "{clean_heading}".
+
+**MANDATORY TASK EXTRACTION (필수 태스크 추출):**
+- **You MUST extract at least one task from this section, even if the text is brief or abstract.**
+- If the text is very short or only contains a process name, extract the main activity from the process name itself.
+- Examples of extracting tasks from brief text:
+  * "서비스 수준 관리 절차서" → Extract task: "서비스 수준 관리" or "서비스 수준 관리 활동"
+  * "요청관리 프로세스" → Extract task: "요청 관리" or "요청 처리"
+  * "변경관리 절차" → Extract task: "변경 관리" or "변경 처리"
+- If the text describes activities, extract each distinct activity as a separate task.
+- If the text is procedural, extract each step as a task.
+- **DO NOT return an empty tasks array. At minimum, extract one task representing the main activity of this process.**
+
+**IMPORTANT**: 
+- If multiple sections share the same base SOP name (e.g., "SOP Name (Part 1)" and "SOP Name (Part 2)"), they all belong to the SAME process and should use the same process name.
+- All tasks, gateways, and events in this section belong to this single process. 
+- Make sure to set parent_process for all tasks to the process name "{clean_heading}".
 """
             
             result = self.chain.invoke({
@@ -302,7 +374,9 @@ class EntityExtractor:
         chunk_id: str = "",
         existing_processes: dict = None,
         existing_roles: dict = None,
-        section_heading: str = None
+        section_heading: str = None,
+        sop_title: str = None,
+        source_text: str = None
     ) -> dict[str, Any]:
         """Convert extracted data to entity objects with relationships."""
         existing_processes = existing_processes or {}
@@ -333,20 +407,26 @@ class EntityExtractor:
         process_name_to_id = dict(existing_processes)
         role_name_to_id = dict(existing_roles)
         
-        # Convert processes - ONE PROCESS PER SECTION RULE
-        # Clean section heading to remove "(Part X)" suffix
+        # Convert processes - ONE PROCESS PER SECTION/SOP RULE
+        # 섹션 제목/SOP 제목과 일치하는지 검증
         import re
-        clean_section_heading = section_heading
-        if section_heading:
-            # "(Part 1)", "(Part 2)" 같은 패턴 제거
-            clean_section_heading = re.sub(r'\s*\(Part\s+\d+\)\s*$', '', section_heading).strip()
         
-        # If section_heading is provided and no processes extracted, create one from cleaned section heading
-        if clean_section_heading and not extracted.processes:
+        # 예상 프로세스 이름 계산 (섹션 제목 또는 SOP 제목에서)
+        expected_process_name = None
+        if sop_title:
+            # SOP 제목에서 "(Part X)" 제거 (혹시 모를 경우 대비)
+            expected_process_name = re.sub(r'\s*\(Part\s+\d+\)\s*$', '', sop_title).strip()
+        elif section_heading:
+            # 섹션 제목에서 "(Part X)" 제거
+            expected_process_name = re.sub(r'\s*\(Part\s+\d+\)\s*$', '', section_heading).strip()
+        
+        if not extracted.processes:
+            # 프로세스가 추출되지 않은 경우
+            fallback_name = expected_process_name or section_heading or "Unknown Process"
             proc_id = generate_id()
             proc = Process(
                 proc_id=proc_id,
-                name=clean_section_heading,
+                name=fallback_name,
                 purpose="",
                 description=""
             )
@@ -354,39 +434,44 @@ class EntityExtractor:
             process_name_to_id[proc.name.lower()] = proc_id
             if chunk_id:
                 entities["entity_chunk_map"][proc_id] = chunk_id
-        # If multiple processes extracted, use only the first one (or cleaned section heading if provided)
-        elif extracted.processes:
-            # If section heading provided, prefer cleaned version over extracted processes
-            if clean_section_heading:
-                proc_id = generate_id()
-                proc = Process(
-                    proc_id=proc_id,
-                    name=clean_section_heading,
-                    purpose=extracted.processes[0].get("description", ""),
-                    description=extracted.processes[0].get("description", "")
-                )
-                entities["processes"].append(proc)
-                process_name_to_id[proc.name.lower()] = proc_id
-                if chunk_id:
-                    entities["entity_chunk_map"][proc_id] = chunk_id
-            else:
-                # Use only the first process (one process per section rule)
-                p = extracted.processes[0]
-                proc_id = generate_id()
-                proc = Process(
-                    proc_id=proc_id,
-                    name=p.get("name", "Unknown Process"),
-                    purpose=p.get("description", ""),
-                    description=p.get("description", "")
-                )
-                entities["processes"].append(proc)
-                process_name_to_id[proc.name.lower()] = proc_id
-                if chunk_id:
-                    entities["entity_chunk_map"][proc_id] = chunk_id
+        else:
+            # LLM이 추출한 프로세스 사용 (첫 번째 프로세스만 사용 - one process per section rule)
+            p = extracted.processes[0]
+            extracted_process_name = p.get("name", "").strip()
+            
+            # 추출된 프로세스 이름이 섹션 제목/SOP 제목과 일치하는지 검증
+            if expected_process_name:
+                # 이름 정규화 (공백, 대소문자 무시)
+                normalized_expected = expected_process_name.lower().strip()
+                normalized_extracted = extracted_process_name.lower().strip()
                 
-                # Warn if multiple processes were extracted
-                if len(extracted.processes) > 1:
-                    print(f"   ⚠️ Warning: {len(extracted.processes)} processes extracted from one section. Using only the first: {proc.name}")
+                # 일치 여부 확인 (부분 일치도 허용)
+                if normalized_extracted not in normalized_expected and normalized_expected not in normalized_extracted:
+                    # 일치하지 않으면 섹션 제목/SOP 제목 우선 사용
+                    print(f"   ⚠️ Warning: Extracted process name '{extracted_process_name}' doesn't match section/SOP '{expected_process_name}'. Using section/SOP name instead.")
+                    final_process_name = expected_process_name
+                else:
+                    # 일치하면 추출된 이름 사용 (하지만 "(Part X)" 제거)
+                    final_process_name = re.sub(r'\s*\(Part\s+\d+\)\s*$', '', extracted_process_name).strip()
+            else:
+                # 예상 이름이 없으면 추출된 이름 사용
+                final_process_name = re.sub(r'\s*\(Part\s+\d+\)\s*$', '', extracted_process_name).strip()
+            
+            proc_id = generate_id()
+            proc = Process(
+                proc_id=proc_id,
+                name=final_process_name,
+                purpose=p.get("description", ""),
+                description=p.get("description", "")
+            )
+            entities["processes"].append(proc)
+            process_name_to_id[proc.name.lower()] = proc_id
+            if chunk_id:
+                entities["entity_chunk_map"][proc_id] = chunk_id
+            
+            # Warn if multiple processes were extracted
+            if len(extracted.processes) > 1:
+                print(f"   ⚠️ Warning: {len(extracted.processes)} processes extracted from one section. Using only the first: {proc.name}")
         
         # Convert roles
         for r in extracted.roles:
@@ -409,6 +494,16 @@ class EntityExtractor:
                     entities["entity_chunk_map"][role_id] = chunk_id
         
         # Convert tasks with relationships
+        # Check if tasks were extracted - warn if process exists but no tasks
+        if not extracted.tasks and entities["processes"]:
+            proc_name = entities["processes"][0].name if entities["processes"] else "Unknown"
+            print(f"   ⚠️ Warning: Process '{proc_name}' extracted but no tasks found.")
+            print(f"      Section heading: '{section_heading}'")
+            if source_text:
+                print(f"      Section content length: {len(source_text)} chars")
+                print(f"      Content preview: {source_text[:100]}...")
+            print(f"      This may indicate the text is too brief or unclear. Consider reviewing the source document.")
+        
         for i, t in enumerate(extracted.tasks):
             task_type_str = (t.get("task_type") or "human").lower()
             task_type = TaskType.HUMAN

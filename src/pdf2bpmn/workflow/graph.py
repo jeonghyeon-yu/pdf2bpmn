@@ -121,7 +121,16 @@ class PDF2BPMNWorkflow:
             chunk_by_page[chunk.page].append(chunk)
         
         for section in sections:
-            if not section.content or len(section.content.strip()) < 50:
+            # Log skipped sections for debugging
+            if not section.content:
+                print(f"   ⚠️ Skipping section '{section.heading}': empty content")
+                continue
+            content_length = len(section.content.strip())
+            if content_length < 50:
+                print(f"   ⚠️ Skipping section '{section.heading}': content too short ({content_length} chars, minimum 50)")
+                # For very short sections, still try to extract if it has a meaningful heading
+                if section.heading and len(section.heading.strip()) > 5:
+                    print(f"      Note: Section has heading '{section.heading}' - consider if this should be processed")
                 continue
             
             # Find relevant chunk for this section (for evidence linking)
@@ -158,7 +167,8 @@ class PDF2BPMNWorkflow:
                 existing_processes=existing_process_names,
                 existing_roles=existing_role_names,
                 existing_tasks=existing_tasks_info,
-                section_heading=section.heading
+                section_heading=section.heading,
+                sop_title=section.sop_title if hasattr(section, 'sop_title') else None
             )
             
             # Convert to entity objects with relationships
@@ -168,8 +178,22 @@ class PDF2BPMNWorkflow:
                 chunk_id=section_chunk_id,
                 existing_processes=self.process_name_to_id,
                 existing_roles=self.role_name_to_id,
-                section_heading=section.heading
+                section_heading=section.heading,
+                sop_title=section.sop_title if hasattr(section, 'sop_title') else None,
+                source_text=section.content
             )
+            
+            # 태스크 추출 로그 추가
+            if entities["tasks"]:
+                proc_name = entities["processes"][0].name if entities["processes"] else "Unknown"
+                print(f"   ✓ Section '{section.heading}' ({proc_name}): {len(entities['tasks'])} tasks extracted")
+                for task in entities["tasks"][:5]:  # 처음 5개만 표시
+                    print(f"      - {task.name} (order: {task.order})")
+                if len(entities["tasks"]) > 5:
+                    print(f"      ... and {len(entities['tasks']) - 5} more tasks")
+            else:
+                proc_name = entities["processes"][0].name if entities["processes"] else "Unknown"
+                print(f"   ⚠️ Section '{section.heading}' ({proc_name}): NO TASKS extracted!")
             
             # Collect entities
             all_processes.extend(entities["processes"])
@@ -294,8 +318,22 @@ class PDF2BPMNWorkflow:
                     chunk_id=section_chunk_id,
                     existing_processes=self.process_name_to_id,
                     existing_roles=self.role_name_to_id,
-                    section_heading=section.heading
+                    section_heading=section.heading,
+                    sop_title=section.sop_title if hasattr(section, 'sop_title') else None,
+                    source_text=section.content
                 )
+                
+                # 태스크 추출 로그 추가
+                if entities["tasks"]:
+                    proc_name = entities["processes"][0].name if entities["processes"] else "Unknown"
+                    print(f"   ✓ Section '{section.heading}' ({proc_name}): {len(entities['tasks'])} tasks extracted")
+                    for task in entities["tasks"][:5]:  # 처음 5개만 표시
+                        print(f"      - {task.name} (order: {task.order})")
+                    if len(entities["tasks"]) > 5:
+                        print(f"      ... and {len(entities['tasks']) - 5} more tasks")
+                else:
+                    proc_name = entities["processes"][0].name if entities["processes"] else "Unknown"
+                    print(f"   ⚠️ Section '{section.heading}' ({proc_name}): NO TASKS extracted!")
                 
                 # Collect entities
                 all_processes.extend(entities["processes"])
@@ -329,6 +367,127 @@ class PDF2BPMNWorkflow:
                 print(f"   ⚠️ 청크 {i+1} 처리 중 오류: {e}")
                 continue
         
+        # 재추출: role/task가 0인 프로세스 검증 및 재추출
+        processes_by_name = {}
+        for proc in all_processes:
+            proc_name_lower = proc.name.lower()
+            if proc_name_lower not in processes_by_name:
+                processes_by_name[proc_name_lower] = []
+            processes_by_name[proc_name_lower].append(proc)
+        
+        # 프로세스별 task/role 개수 확인
+        processes_to_retry = []
+        for proc_name_lower, proc_list in processes_by_name.items():
+            proc_ids = {p.proc_id for p in proc_list}
+            proc_tasks = [t for t in all_tasks if t.process_id in proc_ids]
+            proc_task_role_ids = {self.task_role_map.get(t.task_id) for t in proc_tasks if t.task_id in self.task_role_map}
+            proc_role_ids = {r.role_id for r in all_roles if r.role_id in proc_task_role_ids}
+            
+            if len(proc_tasks) == 0 or len(proc_role_ids) == 0:
+                processes_to_retry.append((proc_list[0], len(proc_tasks), len(proc_role_ids)))
+        
+        # 재추출 수행
+        if processes_to_retry:
+            print(f"\n🔄 {len(processes_to_retry)}개 프로세스에 대해 role/task 재추출 시도...")
+            documents = state.get("documents", [])
+            doc_id = documents[0].doc_id if documents else ""
+            
+            for proc, task_count, role_count in processes_to_retry:
+                print(f"   🔍 재추출: '{proc.name}' (tasks: {task_count}, roles: {role_count})")
+                
+                # 프로세스 이름과 일치하는 섹션 찾기
+                matching_sections = []
+                for section in valid_sections:
+                    section_heading_lower = section.heading.lower() if section.heading else ""
+                    section_sop_title_lower = (section.sop_title.lower() if hasattr(section, 'sop_title') and section.sop_title else "")
+                    proc_name_lower = proc.name.lower()
+                    
+                    # 프로세스 이름과 섹션 제목/SOP 제목이 일치하는지 확인 (부분 일치 허용)
+                    if (proc_name_lower in section_heading_lower or section_heading_lower in proc_name_lower or
+                        proc_name_lower in section_sop_title_lower or section_sop_title_lower in proc_name_lower):
+                        matching_sections.append(section)
+                
+                if not matching_sections:
+                    print(f"      ⚠️ 일치하는 섹션을 찾을 수 없음")
+                    continue
+                
+                # 첫 번째 일치하는 섹션으로 재추출 (여러 섹션이면 모두 시도)
+                for section in matching_sections[:1]:  # 일단 첫 번째 섹션만
+                    section_chunk_id = ""
+                    if section.page_from in chunk_by_page and chunk_by_page[section.page_from]:
+                        section_chunk_id = chunk_by_page[section.page_from][0].chunk_id
+                    
+                    try:
+                        print(f"      📄 섹션 '{section.heading}' 재추출 중...")
+                        # 재추출 (기존 컨텍스트는 사용하지 않고 강제 추출)
+                        extracted = self.entity_extractor.extract_from_text(
+                            section.content,
+                            existing_processes=[],  # 기존 프로세스 무시 (재추출)
+                            existing_roles=[],  # 기존 역할 무시
+                            existing_tasks=[],  # 기존 태스크 무시 (재추출)
+                            section_heading=section.heading,
+                            sop_title=section.sop_title if hasattr(section, 'sop_title') else None
+                        )
+                        
+                        # Convert to entity objects
+                        entities = self.entity_extractor.convert_to_entities(
+                            extracted,
+                            doc_id,
+                            chunk_id=section_chunk_id,
+                            existing_processes={},  # 기존 프로세스 맵 무시
+                            existing_roles={},  # 기존 역할 맵 무시
+                            section_heading=section.heading,
+                            sop_title=section.sop_title if hasattr(section, 'sop_title') else None,
+                            source_text=section.content
+                        )
+                        
+                        # 재추출된 엔티티 확인 및 추가
+                        print(f"      📊 재추출 결과: processes={len(entities['processes'])}, tasks={len(entities['tasks'])}, roles={len(entities['roles'])}, events={len(entities['events'])}, gateways={len(entities['gateways'])}")
+                        
+                        # 재추출된 엔티티 추가 (tasks, roles, events, gateways 모두)
+                        if entities["tasks"]:
+                            for task in entities["tasks"]:
+                                task.process_id = proc.proc_id  # 재추출된 프로세스 대신 기존 프로세스 ID 사용
+                                all_tasks.append(task)
+                                self.task_process_map[task.task_id] = proc.proc_id
+                                self.task_name_to_id[task.name.lower()] = task.task_id
+                            print(f"      ✅ {len(entities['tasks'])} tasks 추가됨")
+                        
+                        if entities["roles"]:
+                            for role in entities["roles"]:
+                                if role.name.lower() not in self.role_name_to_id:
+                                    all_roles.append(role)
+                                    self.role_name_to_id[role.name.lower()] = role.role_id
+                            print(f"      ✅ {len(entities['roles'])} roles 추가됨")
+                        
+                        # events도 추가 (프로세스 ID 설정)
+                        if entities["events"]:
+                            for event in entities["events"]:
+                                event.process_id = proc.proc_id
+                                all_events.append(event)
+                            print(f"      ✅ {len(entities['events'])} events 추가됨")
+                        
+                        # gateways도 추가 (프로세스 ID 설정)
+                        if entities["gateways"]:
+                            for gateway in entities["gateways"]:
+                                gateway.process_id = proc.proc_id
+                                all_gateways.append(gateway)
+                            print(f"      ✅ {len(entities['gateways'])} gateways 추가됨")
+                        
+                        # task_role_map 및 기타 맵 업데이트
+                        self.task_role_map.update(entities.get("task_role_map", {}))
+                        self.entity_chunk_map.update(entities.get("entity_chunk_map", {}))
+                        self.sequence_flows.extend(entities.get("sequence_flows", []))
+                        
+                        if entities["tasks"] or entities["roles"]:
+                            print(f"      ✅ 재추출 성공: {len(entities['tasks'])} tasks, {len(entities['roles'])} roles")
+                        else:
+                            print(f"      ⚠️ 재추출 결과: tasks={len(entities['tasks'])}, roles={len(entities['roles'])} - tasks/roles가 추출되지 않음")
+                    except Exception as e:
+                        import traceback
+                        print(f"      ❌ 재추출 오류: {e}")
+                        print(f"      ❌ 트레이스백: {traceback.format_exc()}")
+        
         return {
             "processes": all_processes,
             "tasks": all_tasks,
@@ -337,6 +496,7 @@ class PDF2BPMNWorkflow:
             "events": all_events,
             "dmn_decisions": all_decisions,
             "dmn_rules": all_rules,
+            "sections": sections,  # sections 정보 보존 (재추출에 필요)
             "current_step": "normalize_entities"
         }
     
@@ -364,22 +524,36 @@ class PDF2BPMNWorkflow:
         # 4. task_process_map도 업데이트
         self._update_task_process_map(process_id_mapping)
         
-        # 5. 유사한 태스크 병합 (같은 역할의 연속 업무)
+        # 5. 태스크 병합 비활성화 (과도한 병합으로 인한 태스크 손실 방지)
+        # 병합은 매우 보수적으로 수행: 정확히 같은 이름이고 같은 프로세스, 같은 역할인 경우만
+        tasks_before_merge = len(tasks)
         tasks, task_id_mapping = self._merge_similar_tasks(tasks)
-        print(f"   Tasks after merge: {len(tasks)}")
+        tasks_after_merge = len(tasks)
+        if tasks_before_merge != tasks_after_merge:
+            print(f"   Tasks after merge: {tasks_before_merge} → {tasks_after_merge} (merged {tasks_before_merge - tasks_after_merge})")
+        else:
+            print(f"   Tasks after merge: {tasks_after_merge} (no merges)")
         
-        # Deduplicate tasks
-        unique_tasks = self._deduplicate_entities(tasks, "Task")
+        # Deduplicate tasks (프로세스별로 중복 제거 - 각 프로세스 내에서만)
+        unique_tasks = self._deduplicate_tasks_by_process(tasks)
         
-        # Deduplicate roles
-        unique_roles = self._deduplicate_entities(roles, "Role")
+        # Deduplicate roles (전역적으로 중복 제거 - Roles는 프로세스 간 공유 가능)
+        unique_roles = self._deduplicate_roles(roles)
         
         # Deduplicate decisions
         unique_decisions = self._deduplicate_entities(decisions, "Decision")
         
+        # Deduplicate events (이벤트 중복 제거)
+        unique_events = self._deduplicate_events(events)
+        
+        # Deduplicate gateways (게이트웨이 중복 제거)
+        unique_gateways = self._deduplicate_gateways(gateways)
+        
         print(f"   Processes: {len(processes)} → {len(unique_processes)} (merged {len(processes) - len(unique_processes)})")
-        print(f"   Tasks: {len(tasks)} → {len(unique_tasks)}")
+        print(f"   Tasks: {len(tasks)} → {len(unique_tasks)} (deduplicated {len(tasks) - len(unique_tasks)})")
         print(f"   Roles: {len(roles)} → {len(unique_roles)}")
+        print(f"   Events: {len(events)} → {len(unique_events)} (deduplicated {len(events) - len(unique_events)})")
+        print(f"   Gateways: {len(gateways)} → {len(unique_gateways)} (deduplicated {len(gateways) - len(unique_gateways)})")
         print(f"   Decisions: {len(decisions)} → {len(unique_decisions)}")
         
         # Store in Neo4j
@@ -392,10 +566,10 @@ class PDF2BPMNWorkflow:
         for role in unique_roles:
             self.neo4j.create_role(role)
         
-        for gateway in gateways:
+        for gateway in unique_gateways:
             self.neo4j.create_gateway(gateway)
         
-        for event in events:
+        for event in unique_events:
             self.neo4j.create_event(event)
         
         for decision in unique_decisions:
@@ -416,7 +590,7 @@ class PDF2BPMNWorkflow:
         )
         
         # Store gateways for sequence flow creation
-        self.all_gateways = gateways
+        self.all_gateways = unique_gateways
         
         # Create sequence flows (NEXT relationships between tasks/gateways)
         print("➡️ Creating sequence flows...")
@@ -539,7 +713,9 @@ class PDF2BPMNWorkflow:
     def _merge_duplicate_processes(self, processes: list) -> tuple[list, dict]:
         """
         같은 이름의 프로세스를 병합하고, 병합된 프로세스 ID 매핑을 반환.
-        "(Part X)"가 포함된 프로세스도 같은 기본 이름으로 병합.
+        
+        정규화된 이름이 동일한 프로세스들을 하나로 병합합니다.
+        정규화는 공백 정리, 소문자 변환을 포함합니다.
         
         Returns:
             tuple: (병합된 프로세스 목록, {기존 process_id -> 병합된 process_id} 매핑)
@@ -547,16 +723,10 @@ class PDF2BPMNWorkflow:
         if not processes:
             return [], {}
         
-        # 이름 정규화 함수: "(Part X)" 제거
-        def normalize_name(name: str) -> str:
-            import re
-            normalized = re.sub(r'\s*\(Part\s+\d+\)\s*$', '', name.lower().strip())
-            return normalized
-        
-        # 정규화된 이름별로 프로세스 그룹화
+        # 정규화된 이름별로 프로세스 그룹화 (일반화된 정규화 사용)
         name_to_processes = {}
         for proc in processes:
-            name_key = normalize_name(proc.name)
+            name_key = self._normalize_name(proc.name)
             if name_key not in name_to_processes:
                 name_to_processes[name_key] = []
             name_to_processes[name_key].append(proc)
@@ -567,15 +737,6 @@ class PDF2BPMNWorkflow:
         for name_key, proc_group in name_to_processes.items():
             # 첫 번째 프로세스를 primary로 선택
             primary = proc_group[0]
-            
-            # primary 프로세스 이름에서 "(Part X)" 제거
-            import re
-            if re.search(r'\(Part\s+\d+\)', primary.name):
-                # 정규화된 이름을 원래 대소문자 형식으로 복원 (첫 글자만 대문자)
-                normalized = normalize_name(primary.name)
-                # 단어별로 첫 글자만 대문자로 변환
-                words = normalized.split()
-                primary.name = ' '.join(word.capitalize() if word else word for word in words)
             
             unique_processes.append(primary)
             
@@ -674,7 +835,11 @@ class PDF2BPMNWorkflow:
         return merged_tasks, task_id_mapping
     
     def _merge_tasks_by_similarity(self, tasks: list, task_id_mapping: dict) -> list:
-        """이름 유사도를 기반으로 태스크를 병합합니다."""
+        """이름 유사도를 기반으로 태스크를 병합합니다.
+        
+        매우 보수적인 병합: 정확히 같은 이름이고 같은 프로세스, 같은 역할인 경우만 병합합니다.
+        유사도 기반 병합은 비활성화하여 태스크 손실을 방지합니다.
+        """
         if len(tasks) <= 1:
             return tasks
         
@@ -687,7 +852,7 @@ class PDF2BPMNWorkflow:
             if i in skip_indices:
                 continue
             
-            task_name = task.name.lower().strip()
+            task_name = self._normalize_name(task.name)
             merged_with = []
             
             # 다른 태스크와 비교
@@ -695,26 +860,14 @@ class PDF2BPMNWorkflow:
                 if i == j or j in skip_indices:
                     continue
                 
-                other_name = other_task.name.lower().strip()
+                other_name = self._normalize_name(other_task.name)
                 
-                # 병합 조건 체크
-                should_merge = False
-                
-                # 1. 한쪽이 다른 쪽을 포함
-                if task_name in other_name or other_name in task_name:
+                # 병합 조건: 정확히 같은 정규화된 이름만 병합 (매우 보수적)
+                # 유사도 기반 병합은 비활성화하여 태스크 손실 방지
+                if task_name == other_name:
                     should_merge = True
-                
-                # 2. 핵심 단어가 같은 경우 (ex: "구매요청서 접수" vs "구매요청서 접수 및 검토")
-                elif self._have_same_core_words(task_name, other_name):
-                    should_merge = True
-                
-                # 3. 연속된 order이고 이름이 매우 유사
-                elif abs(task.order - other_task.order) <= 1:
-                    similarity = self._calc_name_similarity(task_name, other_name)
-                    if similarity > 0.6:
-                        should_merge = True
-                
-                if should_merge:
+                    print(f"   🔗 태스크 병합 (동일 이름): '{task.name}' == '{other_task.name}'")
+                    
                     merged_with.append((j, other_task))
                     skip_indices.add(j)
             
@@ -767,13 +920,68 @@ class PDF2BPMNWorkflow:
         
         return intersection / union if union > 0 else 0.0
     
+    def _deduplicate_tasks_by_process(self, tasks: list) -> list:
+        """프로세스별로 태스크 중복 제거 (각 프로세스 내에서만).
+        
+        같은 프로세스 내에서 정규화된 이름이 동일한 태스크는 중복으로 간주합니다.
+        """
+        if not tasks:
+            return tasks
+        
+        # 프로세스별로 그룹화
+        tasks_by_process = {}
+        for task in tasks:
+            proc_id = task.process_id or "default"
+            if proc_id not in tasks_by_process:
+                tasks_by_process[proc_id] = []
+            tasks_by_process[proc_id].append(task)
+        
+        unique = []
+        for proc_id, proc_tasks in tasks_by_process.items():
+            seen_names = {}
+            for task in proc_tasks:
+                name_key = self._normalize_name(task.name)
+                
+                if name_key in seen_names:
+                    print(f"   🔗 태스크 중복 제거: '{task.name}' (프로세스 {proc_id[:8]}..., 이미 존재: '{seen_names[name_key].name}')")
+                    continue
+                
+                seen_names[name_key] = task
+                unique.append(task)
+        
+        return unique
+    
+    def _deduplicate_roles(self, roles: list) -> list:
+        """역할 중복 제거 (전역적으로 - Roles는 프로세스 간 공유 가능).
+        
+        정규화된 이름이 동일한 역할은 중복으로 간주합니다.
+        벡터 검색은 비활성화하여 과도한 제거를 방지합니다.
+        """
+        if not roles:
+            return roles
+        
+        seen_names = {}
+        unique = []
+        
+        for role in roles:
+            name_key = self._normalize_name(role.name)
+            
+            if name_key in seen_names:
+                print(f"   🔗 역할 중복 제거: '{role.name}' (이미 존재: '{seen_names[name_key].name}')")
+                continue
+            
+            seen_names[name_key] = role
+            unique.append(role)
+        
+        return unique
+    
     def _deduplicate_entities(self, entities: list, entity_type: str) -> list:
-        """Deduplicate entities based on name similarity."""
+        """일반 엔티티 중복 제거 (Decisions 등에 사용)."""
         seen_names = {}
         unique = []
         
         for entity in entities:
-            name = entity.name.lower().strip()
+            name = self._normalize_name(entity.name)
             
             if name in seen_names:
                 continue
@@ -791,6 +999,95 @@ class PDF2BPMNWorkflow:
             
             seen_names[name] = entity
             unique.append(entity)
+        
+        return unique
+    
+    def _normalize_name(self, name: str) -> str:
+        """일반화된 이름 정규화 (언어 독립적).
+        
+        Args:
+            name: 정규화할 이름
+            
+        Returns:
+            정규화된 이름 (소문자, 공백 정리, 구두점 제거)
+        """
+        import re
+        if not name:
+            return ""
+        
+        # 소문자 변환 및 공백 제거
+        normalized = name.lower().strip()
+        
+        # 연속된 공백을 단일 공백으로 변환
+        normalized = re.sub(r'\s+', ' ', normalized)
+        
+        # 앞뒤 공백 제거
+        normalized = normalized.strip()
+        
+        return normalized
+    
+    def _deduplicate_events(self, events: list) -> list:
+        """이벤트 중복 제거 (프로세스별, 정규화된 이름 기준).
+        
+        같은 프로세스 내에서 정규화된 이름이 동일한 이벤트는 중복으로 간주합니다.
+        """
+        if not events:
+            return events
+        
+        # 프로세스별로 그룹화
+        events_by_process = {}
+        for event in events:
+            proc_id = event.process_id or "default"
+            if proc_id not in events_by_process:
+                events_by_process[proc_id] = []
+            events_by_process[proc_id].append(event)
+        
+        unique = []
+        for proc_id, proc_events in events_by_process.items():
+            seen_names = {}
+            for event in proc_events:
+                # 정규화된 이름 사용
+                name_key = self._normalize_name(event.name)
+                
+                if name_key in seen_names:
+                    # 중복된 이벤트는 첫 번째 것만 사용
+                    print(f"   🔗 이벤트 중복 제거: '{event.name}' (프로세스 {proc_id[:8]}..., 이미 존재: '{seen_names[name_key].name}')")
+                    continue
+                
+                seen_names[name_key] = event
+                unique.append(event)
+        
+        return unique
+    
+    def _deduplicate_gateways(self, gateways: list) -> list:
+        """게이트웨이 중복 제거 (프로세스별, 정규화된 이름 기준).
+        
+        같은 프로세스 내에서 정규화된 이름이 동일한 게이트웨이는 중복으로 간주합니다.
+        """
+        if not gateways:
+            return gateways
+        
+        # 프로세스별로 그룹화
+        gateways_by_process = {}
+        for gateway in gateways:
+            proc_id = gateway.process_id or "default"
+            if proc_id not in gateways_by_process:
+                gateways_by_process[proc_id] = []
+            gateways_by_process[proc_id].append(gateway)
+        
+        unique = []
+        for proc_id, proc_gateways in gateways_by_process.items():
+            seen = set()
+            for gateway in proc_gateways:
+                # 정규화된 이름 사용 (일반화된 정규화)
+                name_key = self._normalize_name(gateway.name)
+                
+                if name_key in seen:
+                    print(f"   🔗 게이트웨이 중복 제거: '{gateway.name}' (프로세스 {proc_id[:8]}...)")
+                    continue
+                
+                seen.add(name_key)
+                unique.append(gateway)
         
         return unique
     

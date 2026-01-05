@@ -40,8 +40,16 @@ async def run_server():
     # 폴링 간격 설정 (5초)
     server.polling_interval = 5
     
+    # 로깅 레벨을 DEBUG로 설정하여 상세한 로그 확인
+    logger.setLevel(logging.DEBUG)
+    
     print("\n📡 서버가 todolist를 폴링하기 시작합니다...")
+    print(f"   - agent_type: pdf2bpmn")
+    print(f"   - polling_interval: {server.polling_interval}초")
     print("   (Ctrl+C로 종료)\n")
+    
+    # 서버 속성 확인 (디버깅용)
+    logger.debug(f"ProcessGPTAgentServer 속성: {dir(server)}")
     
     await server.run()
 

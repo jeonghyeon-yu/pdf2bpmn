@@ -43,14 +43,25 @@ class SOPSectionStructure(BaseModel):
 SOP_IDENTIFICATION_PROMPT = """당신은 문서 구조 분석 전문가입니다.
 주어진 문서에서 SOP(표준작업절차, Standard Operating Procedure) 또는 독립적인 업무 프로세스의 경계를 식별해주세요.
 
+**중요: 문서 제목과 SOP 제목을 구분하세요.**
+- 문서 제목 (예: "행정·공공기관 정보시스템 표준운영절차")은 SOP가 아닙니다.
+- SOP는 문서 내부의 구체적인 업무 프로세스입니다 (예: "요청관리 프로세스", "변경관리 절차", "장애관리 절차서" 등).
+
 SOP란:
 - 독립적인 업무 절차나 프로세스를 설명하는 단위
 - "절차", "프로세스", "업무", "처리", "절차서", "매뉴얼", "작업지침" 등의 키워드를 포함할 수 있음
+- 구체적인 업무 영역을 다루는 제목 (예: "요청관리", "변경관리", "장애관리", "구성관리" 등)
 - 문서에 하나의 SOP만 있을 수도 있고, 여러 개의 SOP가 있을 수도 있음
 - 각 SOP는 독립적인 제목이나 헤딩을 가질 수 있음
 
+**SOP 식별 규칙:**
+1. 문서 전체 제목은 SOP가 아닙니다. 문서 내부의 구체적인 프로세스 제목을 찾으세요.
+2. "제N장", "제N절" 같은 장절 구조는 SOP가 아닐 수 있습니다. 구체적인 업무 프로세스 이름을 찾으세요.
+3. "요청관리", "변경관리", "장애관리" 같은 구체적인 업무 영역 이름이 SOP입니다.
+4. 각 SOP는 독립적인 시작과 끝이 있어야 합니다.
+
 문서의 페이지별 텍스트가 제공됩니다. 각 SOP의 다음 정보를 식별해주세요:
-1. SOP 제목 (가능한 경우, 명확하지 않으면 첫 번째 주요 헤딩 사용)
+1. SOP 제목 (구체적인 업무 프로세스 이름, 문서 전체 제목이 아님)
 2. 시작 페이지 번호
 3. 종료 페이지 번호
 
@@ -421,31 +432,33 @@ class PDFExtractor:
                     level=1,
                     page_from=sop_page_from,
                     page_to=abs_page_to,
-                    content=full_sop_text
+                    content=full_sop_text,
+                    sop_title=sop_title  # 원본 SOP 제목 저장
                 )
                 all_sections.append(section)
             else:
                 # Split large SOP into multiple sections by pages
+                # IMPORTANT: All sections from the same SOP should use the same heading (no Part numbers)
+                # This ensures they are treated as one process
                 current_section_pages = []
                 current_section_text = ""
                 current_page_from = sop_page_from
-                part_number = 1
-                total_parts_estimated = (len(full_sop_text) // MAX_SECTION_SIZE) + 1
                 
                 for page_num, text in sop_pages:
                     # Check if adding this page would exceed the limit
                     if current_section_text and len(current_section_text) + len(text) > MAX_SECTION_SIZE:
                         # Save current section
                         abs_page_to = current_section_pages[-1][0] if current_section_pages else current_page_from
-                        section_title = f"{sop_title} (Part {part_number})" if total_parts_estimated > 1 else sop_title
+                        # Use SOP title directly, without Part number
                         section = Section(
                             section_id=generate_id(),
                             doc_id=doc_id,
-                            heading=section_title,
+                            heading=sop_title,  # Part 제거: 원본 SOP 제목만 사용
                             level=1,
                             page_from=current_page_from,
                             page_to=abs_page_to,
-                            content=current_section_text
+                            content=current_section_text,
+                            sop_title=sop_title  # 원본 SOP 제목 저장
                         )
                         all_sections.append(section)
                         
@@ -453,7 +466,6 @@ class PDFExtractor:
                         current_section_pages = [(page_num, text)]
                         current_section_text = text
                         current_page_from = page_num
-                        part_number += 1
                     else:
                         current_section_pages.append((page_num, text))
                         if current_section_text:
@@ -464,15 +476,16 @@ class PDFExtractor:
                 # Save the last section
                 if current_section_text:
                     abs_page_to = current_section_pages[-1][0] if current_section_pages else current_page_from
-                    section_title = f"{sop_title} (Part {part_number})" if total_parts_estimated > 1 else sop_title
+                    # Use SOP title directly, without Part number
                     section = Section(
                         section_id=generate_id(),
                         doc_id=doc_id,
-                        heading=section_title,
+                        heading=sop_title,  # Part 제거: 원본 SOP 제목만 사용
                         level=1,
                         page_from=current_page_from,
                         page_to=abs_page_to,
-                        content=current_section_text
+                        content=current_section_text,
+                        sop_title=sop_title  # 원본 SOP 제목 저장
                     )
                     all_sections.append(section)
         

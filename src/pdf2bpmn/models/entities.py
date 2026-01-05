@@ -73,6 +73,7 @@ class Section(BaseEntity):
     page_from: int
     page_to: int
     content: str = ""
+    sop_title: Optional[str] = None  # 원본 SOP 제목 (Section이 분할된 경우 원본 SOP 식별용)
 
 
 class ReferenceChunk(BaseEntity):
