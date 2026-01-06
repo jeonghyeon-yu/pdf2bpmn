@@ -16,6 +16,15 @@ from pydantic import BaseModel
 from ..config import Config
 from ..graph.neo4j_client import Neo4jClient
 from ..workflow.graph import PDF2BPMNWorkflow
+from .executor_api import (
+    execute_pdf2bpmn,
+    get_executor_status,
+    cancel_executor_job,
+    list_executor_jobs,
+    ExecutorRequest,
+    ExecutorResponse,
+    ExecutorStatus,
+)
 
 app = FastAPI(
     title="PDF2BPMN API",
@@ -992,6 +1001,115 @@ async def get_pdf_file(filename: str):
     if not pdf_path.exists():
         raise HTTPException(404, "PDF file not found")
     return FileResponse(pdf_path, media_type="application/pdf")
+
+
+# ==================== Executor API Endpoints ====================
+
+@app.post("/api/executor/execute", response_model=ExecutorResponse)
+async def api_execute_executor(
+    request: ExecutorRequest,
+    background_tasks: BackgroundTasks
+):
+    """
+    PDF2BPMN Executor 실행 (API 방식)
+    
+    polling 방식 대신 직접 API로 호출하여 실행합니다.
+    
+    **요청 예시:**
+    ```json
+    {
+        "task_id": "task_123",
+        "proc_inst_id": "proc_inst_456",
+        "tenant_id": "tenant_789",
+        "pdf_paths": [
+            "/path/to/file.pdf",
+            "http://127.0.0.1:54321/storage/v1/object/public/files/uploads/file.pdf"
+        ],
+        "user_input": "{\"pdf_paths\": [\"/path/to/file.pdf\"]}",
+        "query": "{\"pdf_paths\": [\"/path/to/file.pdf\"]}",
+        "form_fields": {
+            "attachment": {
+                "fullPath": "/path/to/file.pdf"
+            }
+        }
+    }
+    ```
+    
+    **응답 예시:**
+    ```json
+    {
+        "job_id": "uuid-here",
+        "status": "pending",
+        "message": "작업이 시작되었습니다."
+    }
+    ```
+    """
+    return await execute_pdf2bpmn(request, background_tasks)
+
+
+@app.get("/api/executor/status/{job_id}", response_model=ExecutorStatus)
+async def api_get_executor_status(job_id: str):
+    """
+    Executor 실행 상태 조회
+    
+    **응답 예시:**
+    ```json
+    {
+        "job_id": "uuid-here",
+        "status": "processing",
+        "current_step": "extract_candidates",
+        "progress": 50,
+        "message": "엔티티 추출 중...",
+        "events": [...]
+    }
+    ```
+    """
+    return get_executor_status(job_id)
+
+
+@app.post("/api/executor/cancel/{job_id}")
+async def api_cancel_executor(job_id: str):
+    """
+    Executor 작업 취소
+    
+    **응답 예시:**
+    ```json
+    {
+        "job_id": "uuid-here",
+        "status": "cancelled",
+        "message": "작업이 취소되었습니다."
+    }
+    ```
+    """
+    return cancel_executor_job(job_id)
+
+
+@app.get("/api/executor/jobs", response_model=list[ExecutorStatus])
+async def api_list_executor_jobs(
+    status: Optional[str] = None,
+    limit: int = 100
+):
+    """
+    Executor 작업 목록 조회
+    
+    **쿼리 파라미터:**
+    - status: 상태 필터 (pending, processing, completed, failed, cancelled)
+    - limit: 최대 반환 개수 (기본값: 100)
+    
+    **응답 예시:**
+    ```json
+    [
+        {
+            "job_id": "uuid-here",
+            "status": "completed",
+            "progress": 100,
+            "result": {...}
+        },
+        ...
+    ]
+    ```
+    """
+    return list_executor_jobs(status_filter=status, limit=limit)
 
 
 def run_server():

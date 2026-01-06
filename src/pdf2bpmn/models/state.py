@@ -43,6 +43,7 @@ class GraphState(TypedDict):
     documents: Annotated[list[Document], merge_list]
     sections: Annotated[list[Section], merge_list]
     reference_chunks: Annotated[list[ReferenceChunk], merge_list]
+    pdf_mega_process: str | None  # PDF 전체 요약으로 추출된 mega_process
     
     # Extracted entities
     processes: Annotated[list[Process], merge_list]

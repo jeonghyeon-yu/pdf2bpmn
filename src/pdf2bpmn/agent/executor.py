@@ -9,6 +9,7 @@ import uuid
 import asyncio
 import concurrent.futures
 import os
+import xml.etree.ElementTree as ET
 from datetime import datetime
 from typing import Optional, Dict, Any, List
 from pathlib import Path
@@ -1193,6 +1194,20 @@ class PDF2BPMNExecutor(AgentExecutor):
             # BPMN XML 내용 가져오기
             bpmn_xmls = state.get("bpmn_xmls", {})
             
+            # PDF 전체 요약으로 추출된 mega_process 가져오기 (이미 추출 단계에서 완료됨)
+            pdf_mega_process = state.get("pdf_mega_process")
+            documents = state.get("documents", [])
+            
+            # fallback: pdf_mega_process가 없으면 문서 제목 사용
+            if not pdf_mega_process or pdf_mega_process == "":
+                if documents and len(documents) > 0:
+                    pdf_mega_process = documents[0].title if hasattr(documents[0], 'title') else None
+                    if not pdf_mega_process or pdf_mega_process == "":
+                        pdf_mega_process = Path(documents[0].source).stem if hasattr(documents[0], 'source') else None
+                logger.info(f"📄 PDF 문서 제목 사용 (Mega Process fallback): {pdf_mega_process}")
+            else:
+                logger.info(f"📄 PDF 전체 요약 결과 사용 (Mega Process): {pdf_mega_process}")
+            
             # BPMN XML → processDefinition JSON 변환기 초기화
             converter = BPMNToJSONConverter()
             
@@ -1210,8 +1225,242 @@ class PDF2BPMNExecutor(AgentExecutor):
                             process_definition_id=proc_id,
                             process_name=proc.name
                         )
+                        
+                        # participants.name을 processDefinitionName에 설정
+                        if process_definition.get("participants") and isinstance(process_definition["participants"], dict):
+                            participants_name = process_definition["participants"].get("name")
+                            if participants_name:
+                                process_definition["processDefinitionName"] = participants_name
+                        
                         process_definitions[proc_id] = process_definition
                         logger.info(f"✅ processDefinition 변환 완료: {proc.name}")
+                        
+                        # proc_def 테이블에 저장
+                        if self._supabase_client and tenant_id:
+                            try:
+                                logger.info(f"💾 proc_def 테이블에 저장 중: {proc.name}")
+                                
+                                # proc_def_id 결정 (우선순위: proc.proc_def_id > 프로세스 이름 기반 생성)
+                                proc_def_table_id = proc.proc_def_id
+                                if not proc_def_table_id:
+                                    # proc_def_id가 없으면 프로세스 이름을 기반으로 생성 (간단한 fallback)
+                                    # 실제로는 LLM이 추출한 process_id를 사용하는 것이 권장됨
+                                    import re
+                                    # 한국어/영어를 포함한 프로세스 이름을 snake_case로 변환 시도
+                                    name = process_definition.get("processDefinitionName", proc.name)
+                                    # 영문/숫자는 유지, 한글/특수문자는 언더스코어로 변환 후 정리
+                                    proc_def_table_id = re.sub(r'[^\w\s-]', '', name)  # 특수문자 제거
+                                    proc_def_table_id = re.sub(r'[-\s]+', '_', proc_def_table_id)  # 공백/하이픈을 언더스코어로
+                                    proc_def_table_id = proc_def_table_id.lower().strip('_')  # 소문자 변환, 양끝 언더스코어 제거
+                                    if not proc_def_table_id:
+                                        # 변환 실패 시 UUID의 앞부분 사용
+                                        proc_def_table_id = proc_id.replace('-', '_')[:30]
+                                    logger.info(f"   - proc_def_id가 없어 프로세스 이름 기반으로 생성: {proc_def_table_id}")
+                                else:
+                                    logger.info(f"   - 추출된 proc_def_id 사용: {proc_def_table_id}")
+                                
+                                process_def_record = {
+                                    "id": proc_def_table_id,  # proc_def 테이블의 id는 snake_case 형식
+                                    "name": process_definition.get("processDefinitionName", proc.name),
+                                    "definition": process_definition,  # dict 객체를 직접 전달 (Supabase가 자동으로 JSONB로 변환)
+                                    "bpmn": bpmn_xml,
+                                    "uuid": str(uuid.uuid4()),
+                                    "tenant_id": tenant_id,
+                                    "isdeleted": False,
+                                    "owner": None,
+                                    "type": "bpmn",
+                                }
+                                
+                                # proc_def 테이블에 저장 (uuid가 primary key)
+                                # 먼저 동일 id와 tenant_id로 기존 레코드 확인
+                                existing_proc = self._supabase_client.table("proc_def").select(
+                                    "uuid"
+                                ).eq("id", proc_def_table_id).eq("tenant_id", tenant_id).execute()
+                                
+                                if existing_proc.data and len(existing_proc.data) > 0:
+                                    # 기존 레코드가 있으면 uuid를 사용하여 업데이트
+                                    existing_uuid = existing_proc.data[0].get("uuid")
+                                    process_def_record["uuid"] = existing_uuid
+                                    self._supabase_client.table("proc_def").update(
+                                        process_def_record
+                                    ).eq("uuid", existing_uuid).execute()
+                                    logger.info(f"✅ proc_def 테이블 업데이트 완료: {proc.name}")
+                                else:
+                                    # 신규 레코드 삽입
+                                    self._supabase_client.table("proc_def").insert(
+                                        process_def_record
+                                    ).execute()
+                                    logger.info(f"✅ proc_def 테이블 저장 완료: {proc.name}")
+                                
+                                # configuration 테이블의 proc_map 업데이트
+                                logger.info(f"💾 configuration.proc_map 업데이트 중: {proc.name}")
+                                
+                                # Mega Process 결정 (우선순위: 이미 추출된 proc.mega_process_id > PDF 전체 요약 > 문서 제목 > "미분류")
+                                mega_process_id = proc.mega_process_id
+                                if not mega_process_id or mega_process_id == "":
+                                    mega_process_id = pdf_mega_process
+                                if not mega_process_id or mega_process_id == "":
+                                    mega_process_id = "미분류"
+                                
+                                # Major Process 결정 (프로세스의 major_process_id 사용, 없으면 null)
+                                major_process_id = proc.major_process_id
+                                if major_process_id == "":
+                                    major_process_id = None
+                                
+                                logger.info(f"   - Mega Process: {mega_process_id} (PDF 전체를 묶는 최상단)")
+                                logger.info(f"   - Major Process: {major_process_id or '없음'} (중간 분류)")
+                                
+                                # 기존 proc_map 조회 (key='proc_map')
+                                config_response = self._supabase_client.table("configuration").select(
+                                    "uuid, value"
+                                ).eq("key", "proc_map").eq("tenant_id", tenant_id).execute()
+                                
+                                # proc_map 가져오기
+                                proc_map = {}
+                                proc_map_uuid = None
+                                
+                                if config_response.data and len(config_response.data) > 0:
+                                    proc_map_uuid = config_response.data[0].get("uuid")
+                                    existing_value = config_response.data[0].get("value")
+                                    if existing_value:
+                                        if isinstance(existing_value, str):
+                                            proc_map = json.loads(existing_value)
+                                        else:
+                                            proc_map = existing_value
+                                
+                                # proc_map 구조 초기화 (mega_proc_list를 최상단으로 사용)
+                                if not proc_map.get("mega_proc_list"):
+                                    proc_map["mega_proc_list"] = []
+                                
+                                # 계층 구조에 맞춰서 처리: Mega → Major → Sub 순서
+                                # 1. Mega Process 찾기 또는 생성
+                                mega_proc = None
+                                for mega in proc_map["mega_proc_list"]:
+                                    if mega.get("id") == mega_process_id or mega.get("name") == mega_process_id:
+                                        mega_proc = mega
+                                        break
+                                
+                                if not mega_proc:
+                                    mega_proc = {
+                                        "id": mega_process_id,
+                                        "name": mega_process_id,
+                                        "major_proc_list": []
+                                    }
+                                    proc_map["mega_proc_list"].append(mega_proc)
+                                    logger.info(f"   - 새 Mega 프로세스 생성: {mega_process_id}")
+                                
+                                # 2. Major Process 찾기 또는 생성 (같은 Mega 내에서)
+                                if major_process_id:
+                                    # Major Process가 있는 경우
+                                    if not mega_proc.get("major_proc_list"):
+                                        mega_proc["major_proc_list"] = []
+                                    
+                                    major_proc = None
+                                    for major in mega_proc["major_proc_list"]:
+                                        if major.get("id") == major_process_id or major.get("name") == major_process_id:
+                                            major_proc = major
+                                            break
+                                    
+                                    if not major_proc:
+                                        major_proc = {
+                                            "id": major_process_id,
+                                            "name": major_process_id,
+                                            "sub_proc_list": []
+                                        }
+                                        mega_proc["major_proc_list"].append(major_proc)
+                                        logger.info(f"   - 새 Major 프로세스 생성: {major_process_id}")
+                                    
+                                    # 서브 프로세스 리스트 초기화
+                                    if not major_proc.get("sub_proc_list"):
+                                        major_proc["sub_proc_list"] = []
+                                    
+                                    # 3. 같은 Mega/Major 조합 내에서만 Sub Process 중복 확인
+                                    process_exists = False
+                                    for sub_proc in major_proc["sub_proc_list"]:
+                                        if sub_proc.get("id") == proc_def_table_id:
+                                            # 기존 프로세스는 이름만 업데이트
+                                            sub_proc["name"] = process_definition.get("processDefinitionName", proc.name)
+                                            process_exists = True
+                                            logger.info(f"   - 기존 프로세스 업데이트: {proc.name} → {mega_process_id}/{major_process_id}")
+                                            break
+                                    
+                                    # 중복이 아니면 추가
+                                    if not process_exists:
+                                        major_proc["sub_proc_list"].append({
+                                            "id": proc_def_table_id,
+                                            "name": process_definition.get("processDefinitionName", proc.name),
+                                            "path": proc_def_table_id,
+                                            "new": True
+                                        })
+                                        logger.info(f"   - 프로세스 추가 완료: {proc.name} → {mega_process_id}/{major_process_id}")
+                                else:
+                                    # Major Process가 없는 경우 - "미분류" Major Process 사용
+                                    if not mega_proc.get("major_proc_list"):
+                                        mega_proc["major_proc_list"] = []
+                                    
+                                    unclassified_major = None
+                                    for major in mega_proc["major_proc_list"]:
+                                        if major.get("id") == "unclassified_major" or major.get("name") == "미분류":
+                                            unclassified_major = major
+                                            break
+                                    
+                                    if not unclassified_major:
+                                        unclassified_major = {
+                                            "id": "unclassified_major",
+                                            "name": "미분류",
+                                            "sub_proc_list": []
+                                        }
+                                        mega_proc["major_proc_list"].append(unclassified_major)
+                                    
+                                    # 서브 프로세스 리스트 초기화
+                                    if not unclassified_major.get("sub_proc_list"):
+                                        unclassified_major["sub_proc_list"] = []
+                                    
+                                    # 3. 같은 Mega/미분류 조합 내에서만 Sub Process 중복 확인
+                                    process_exists = False
+                                    for sub_proc in unclassified_major["sub_proc_list"]:
+                                        if sub_proc.get("id") == proc_def_table_id:
+                                            # 기존 프로세스는 이름만 업데이트
+                                            sub_proc["name"] = process_definition.get("processDefinitionName", proc.name)
+                                            process_exists = True
+                                            logger.info(f"   - 기존 프로세스 업데이트: {proc.name} → {mega_process_id}/미분류")
+                                            break
+                                    
+                                    # 중복이 아니면 추가
+                                    if not process_exists:
+                                        unclassified_major["sub_proc_list"].append({
+                                            "id": proc_def_table_id,
+                                            "name": process_definition.get("processDefinitionName", proc.name),
+                                            "path": proc_def_table_id,
+                                            "new": True
+                                        })
+                                        logger.info(f"   - 프로세스 추가 완료: {proc.name} → {mega_process_id}/미분류")
+                                
+                                # configuration 테이블에 upsert
+                                config_record = {
+                                    "uuid": proc_map_uuid or str(uuid.uuid4()),
+                                    "key": "proc_map",
+                                    "value": proc_map,
+                                    "tenant_id": tenant_id
+                                }
+                                
+                                if proc_map_uuid:
+                                    # 기존 레코드 업데이트
+                                    self._supabase_client.table("configuration").update(
+                                        {"value": proc_map}
+                                    ).eq("uuid", proc_map_uuid).execute()
+                                else:
+                                    # 신규 레코드 삽입
+                                    self._supabase_client.table("configuration").insert(
+                                        config_record
+                                    ).execute()
+                                
+                                logger.info(f"✅ configuration.proc_map 업데이트 완료: {proc.name}")
+                                
+                            except Exception as e:
+                                logger.error(f"❌ 데이터베이스 저장 실패 ({proc.name}): {e}", exc_info=True)
+                                # 저장 실패해도 계속 진행
+                        
                     except Exception as e:
                         logger.error(f"❌ processDefinition 변환 실패 ({proc.name}): {e}", exc_info=True)
                         process_definitions[proc_id] = None

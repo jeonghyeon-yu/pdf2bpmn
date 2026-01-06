@@ -53,6 +53,28 @@ Analyze the following text and extract:
    - DO NOT extract multiple processes from a single section - all tasks/activities belong to ONE process.
    - DO NOT create separate processes for different parts of the same SOP - they are all part of ONE process.
    - If the text describes sub-steps or detailed procedures, they are TASKS within the main process, NOT separate processes.
+   
+   **MEGA/MAJOR 프로세스 분류 (프로세스 계층 구조):**
+   - **중요**: 한 PDF 문서의 모든 프로세스는 같은 Mega Process에 속합니다.
+   - **Mega Process (최상단 분류)**: PDF 문서 전체를 묶는 최상단 카테고리 (한글)
+     * PDF 문서 전체 내용을 요약하여 문서의 주요 주제나 영역을 파악
+     * 예시: "운영 관리", "IT 서비스 관리", "구매 관리", "인사 관리", "재무 관리"
+     * 한 PDF 문서의 모든 SOP(절차서)는 이 Mega Process 하위에 속함
+     * 문서 전체 내용을 분석하여 가장 적절한 상위 분류를 설정
+   - **Major Process (중간 분류)**: Mega Process 하위의 세부 카테고리 (한글)
+     * **중요**: 문서 구조에서 명확하게 파악 가능한 중간 분류를 추출해야 함
+     * 문서 내 챕터, 대제목, 중간 섹션 제목, 목차 구조에서 파악
+     * 예시: "인시던트 관리", "변경 관리", "용역 관리", "요청 관리", "매입 관리"
+     * "제N장", "제N절", "Part N", "Chapter N" 같은 구조적 구분에서 추출
+     * 섹션 제목이나 챕터 제목이 Major Process가 될 수 있음
+     * **반드시 문서 구조를 분석하여 Major Process를 추출하려고 노력하세요**
+     * 명확하지 않은 경우에만 null로 설정 (Mega Process 바로 하위에 SOP가 위치)
+   - **추출 규칙:**
+     * **한 PDF의 모든 프로세스는 같은 mega_process_id를 가져야 함**
+     * 문서 전체 내용을 요약하여 문서의 주요 주제를 mega_process_id로 설정
+     * major_process_id는 문서 구조(목차, 챕터, 섹션)를 분석하여 추출
+     * "제1장 요청 관리", "제2장 변경 관리" 같은 구조에서 "요청 관리", "변경 관리"를 major_process_id로 추출
+     * 섹션 제목이나 중간 제목이 Major Process가 될 수 있음
 2. **Tasks/Activities**: Individual activities or actions (행위: ~한다, ~해야 한다, 점검, 승인, 검토, 접수, 등록, 통보, 보고)
    **MANDATORY TASK EXTRACTION (필수 태스크 추출):**
    - **You MUST extract at least one task from this section, even if the text is brief or abstract.**
@@ -111,6 +133,25 @@ For each entity, provide:
 - evidence: The exact text span that supports this extraction
 - confidence: Your confidence level (0.0 to 1.0)
 - order: Sequential order number if identifiable (1, 2, 3...)
+
+For processes, also identify:
+- process_id: 프로세스 식별자 (snake_case 형식의 영어 ID, proc_def 테이블의 id 필드로 사용됨)
+  * 예시: "구성 관리 절차서" → "configuration_management_procedure"
+  * 예시: "요청 관리 절차서" → "request_management_procedure"
+  * 프로세스 이름을 영어로 번역한 후 snake_case 형식으로 변환
+  * 소문자, 언더스코어(_) 사용, 특수문자 제거
+- mega_process_id: Mega Process 이름 (최상단 분류, PDF 전체를 묶는 카테고리, 한글)
+  * 한 PDF 문서의 모든 프로세스는 같은 mega_process_id를 가져야 함
+  * 문서 제목이나 문서의 주요 주제를 기반으로 설정
+  * 예시: "운영 관리", "IT 서비스 관리", "구매 관리"
+- major_process_id: Major Process 이름 (중간 분류, Mega Process 하위의 세부 카테고리, 한글)
+  * 문서 내 챕터, 대제목, 중간 섹션 제목에서 파악
+  * 예시: "인시던트 관리", "변경 관리", "용역 관리"
+  * 명확하지 않은 경우 null로 설정
+- name: 프로세스 이름 (실제 SOP/절차서 이름)
+- description: 프로세스 설명
+- evidence: 근거 텍스트
+- confidence: 신뢰도
 
 For tasks, also identify:
 - task_type: "human" (사람이 수행), "agent" (AI/자동화 가능), "system" (시스템 자동)
@@ -428,7 +469,10 @@ class EntityExtractor:
                 proc_id=proc_id,
                 name=fallback_name,
                 purpose="",
-                description=""
+                description="",
+                mega_process_id=None,
+                major_process_id=None,
+                proc_def_id=None  # fallback 케이스에서는 None (executor에서 생성)
             )
             entities["processes"].append(proc)
             process_name_to_id[proc.name.lower()] = proc_id
@@ -457,12 +501,29 @@ class EntityExtractor:
                 # 예상 이름이 없으면 추출된 이름 사용
                 final_process_name = re.sub(r'\s*\(Part\s+\d+\)\s*$', '', extracted_process_name).strip()
             
+            # mega/major 프로세스 ID 추출
+            mega_process_id = p.get("mega_process_id")
+            major_process_id = p.get("major_process_id")
+            # 빈 문자열을 None으로 변환
+            if mega_process_id == "":
+                mega_process_id = None
+            if major_process_id == "":
+                major_process_id = None
+            
+            # proc_def_id 추출 (LLM이 추출한 process_id 사용)
+            proc_def_id = p.get("process_id")
+            if proc_def_id == "":
+                proc_def_id = None
+            
             proc_id = generate_id()
             proc = Process(
                 proc_id=proc_id,
                 name=final_process_name,
                 purpose=p.get("description", ""),
-                description=p.get("description", "")
+                description=p.get("description", ""),
+                mega_process_id=mega_process_id,
+                major_process_id=major_process_id,
+                proc_def_id=proc_def_id
             )
             entities["processes"].append(proc)
             process_name_to_id[proc.name.lower()] = proc_id

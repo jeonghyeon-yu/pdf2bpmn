@@ -23,7 +23,9 @@ BPMN_TEMPLATE = """<?xml version="1.0" encoding="UTF-8"?>
   
   <bpmn:process id="Process_{{ process.proc_id }}" 
                 name="{{ process.name }}" 
-                isExecutable="true">
+                isExecutable="true"
+                {% if process.mega_process_id %}megaProcessId="{{ process.mega_process_id }}"{% endif %}
+                {% if process.major_process_id %}majorProcessId="{{ process.major_process_id }}"{% endif %}>
     
     <!-- Lanes for Roles -->
     <bpmn:laneSet id="LaneSet_{{ process.proc_id }}">

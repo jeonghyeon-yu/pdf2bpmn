@@ -110,6 +110,9 @@ class Process(BaseEntity):
     triggers: list[str] = Field(default_factory=list)
     outcomes: list[str] = Field(default_factory=list)
     description: str = ""
+    mega_process_id: Optional[str] = None  # Mega Process (대분류)
+    major_process_id: Optional[str] = None  # Major Process (중분류)
+    proc_def_id: Optional[str] = None  # proc_def 테이블의 id (snake_case 형식)
 
 
 class Task(BaseEntity):

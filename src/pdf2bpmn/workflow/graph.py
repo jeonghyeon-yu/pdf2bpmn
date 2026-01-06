@@ -64,10 +64,86 @@ class PDF2BPMNWorkflow:
             for section in doc_sections:
                 self.neo4j.create_section(section)
         
+        # PDF 전체 내용 요약하여 mega_process 결정
+        pdf_mega_process = None
+        if documents and len(documents) > 0 and sections:
+            try:
+                # PDF 전체 텍스트 수집 (섹션 내용 합치기)
+                full_text = ""
+                for section in sections[:20]:  # 최대 20개 섹션만 사용
+                    if hasattr(section, 'content') and section.content:
+                        full_text += section.content + "\n\n"
+                
+                if full_text:
+                    # LLM을 사용하여 PDF 전체 내용 요약 및 mega_process 추출
+                    from langchain_openai import ChatOpenAI
+                    from langchain_core.prompts import ChatPromptTemplate
+                    import json
+                    import re
+                    
+                    print("📄 PDF 전체 내용 요약 중 (Mega Process 추출)...")
+                    llm_kwargs = {
+                        "model": Config.OPENAI_MODEL,
+                        "api_key": Config.OPENAI_API_KEY,
+                        "temperature": 0
+                    }
+                    if Config.OPENAI_BASE_URL:
+                        llm_kwargs["base_url"] = Config.OPENAI_BASE_URL
+                    
+                    llm = ChatOpenAI(**llm_kwargs)
+                    prompt = ChatPromptTemplate.from_template("""
+당신은 문서 분석 전문가입니다. 주어진 PDF 문서의 전체 내용을 분석하여 문서의 주요 주제나 영역을 파악해주세요.
+
+문서 내용:
+{content}
+
+이 문서의 주요 주제나 영역을 한글로 2-5단어로 요약해주세요. 
+예시: "운영 관리", "IT 서비스 관리", "구매 관리", "인사 관리", "재무 관리"
+
+응답 형식:
+{{"mega_process": "주요 주제나 영역"}}
+
+JSON 형식으로만 응답하세요.
+""")
+                    
+                    # 텍스트가 너무 길면 앞부분만 사용 (약 5000자)
+                    content_for_summary = full_text[:5000] if len(full_text) > 5000 else full_text
+                    
+                    chain = prompt | llm
+                    response = chain.invoke({"content": content_for_summary})
+                    
+                    # JSON 파싱
+                    json_match = re.search(r'\{[^}]+\}', response.content, re.DOTALL)
+                    if json_match:
+                        summary_data = json.loads(json_match.group())
+                        pdf_mega_process = summary_data.get("mega_process")
+                        print(f"📄 PDF 전체 내용 요약 결과 (Mega Process): {pdf_mega_process}")
+                    else:
+                        print("⚠️ PDF 요약 응답에서 JSON을 찾을 수 없습니다.")
+                
+                # 요약 실패 시 문서 제목 사용
+                if not pdf_mega_process or pdf_mega_process == "":
+                    pdf_mega_process = documents[0].title if hasattr(documents[0], 'title') else None
+                    if not pdf_mega_process or pdf_mega_process == "":
+                        from pathlib import Path
+                        pdf_mega_process = Path(documents[0].source).stem if hasattr(documents[0], 'source') else None
+                    print(f"📄 PDF 문서 제목 사용 (Mega Process): {pdf_mega_process}")
+                    
+            except Exception as e:
+                print(f"⚠️ PDF 전체 내용 요약 실패: {e}, 문서 제목 사용")
+                # 실패 시 문서 제목 사용
+                if documents and len(documents) > 0:
+                    pdf_mega_process = documents[0].title if hasattr(documents[0], 'title') else None
+                    if not pdf_mega_process or pdf_mega_process == "":
+                        from pathlib import Path
+                        pdf_mega_process = Path(documents[0].source).stem if hasattr(documents[0], 'source') else None
+                    print(f"📄 PDF 문서 제목 사용 (Mega Process): {pdf_mega_process}")
+        
         return {
             "documents": documents,
             "sections": sections,
             "reference_chunks": chunks,
+            "pdf_mega_process": pdf_mega_process,  # PDF 전체 요약 결과 저장
             "current_step": "segment_sections"
         }
     
@@ -111,6 +187,7 @@ class PDF2BPMNWorkflow:
         sections = state.get("sections", [])
         documents = state.get("documents", [])
         chunks = state.get("reference_chunks", [])
+        pdf_mega_process = state.get("pdf_mega_process")  # PDF 전체 요약으로 추출된 mega_process
         doc_id = documents[0].doc_id if documents else ""
         
         # Create chunk index for linking
@@ -225,6 +302,20 @@ class PDF2BPMNWorkflow:
             for task in entities["tasks"]:
                 self.task_name_to_id[task.name.lower()] = task.task_id
         
+        # PDF 전체 요약으로 추출된 mega_process를 모든 프로세스에 적용
+        if pdf_mega_process:
+            for proc in all_processes:
+                if not proc.mega_process_id or proc.mega_process_id == "":
+                    proc.mega_process_id = pdf_mega_process
+                    print(f"   📌 프로세스 '{proc.name}'에 Mega Process 설정: {pdf_mega_process}")
+        
+        # PDF 전체 요약으로 추출된 mega_process를 모든 프로세스에 적용
+        if pdf_mega_process:
+            for proc in all_processes:
+                if not proc.mega_process_id or proc.mega_process_id == "":
+                    proc.mega_process_id = pdf_mega_process
+                    print(f"   📌 프로세스 '{proc.name}'에 Mega Process 설정: {pdf_mega_process}")
+        
         return {
             "processes": all_processes,
             "tasks": all_tasks,
@@ -251,6 +342,7 @@ class PDF2BPMNWorkflow:
         sections = state.get("sections", [])
         documents = state.get("documents", [])
         chunks = state.get("reference_chunks", [])
+        pdf_mega_process = state.get("pdf_mega_process")  # PDF 전체 요약으로 추출된 mega_process
         doc_id = documents[0].doc_id if documents else ""
         
         # Filter valid sections
@@ -487,6 +579,13 @@ class PDF2BPMNWorkflow:
                         import traceback
                         print(f"      ❌ 재추출 오류: {e}")
                         print(f"      ❌ 트레이스백: {traceback.format_exc()}")
+        
+        # PDF 전체 요약으로 추출된 mega_process를 모든 프로세스에 적용
+        if pdf_mega_process:
+            for proc in all_processes:
+                if not proc.mega_process_id or proc.mega_process_id == "":
+                    proc.mega_process_id = pdf_mega_process
+                    print(f"   📌 프로세스 '{proc.name}'에 Mega Process 설정: {pdf_mega_process}")
         
         return {
             "processes": all_processes,
